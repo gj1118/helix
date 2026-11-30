@@ -1051,3 +1051,49 @@ async fn scrolling_into_another_block_waits_like_a_move() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// An arrow function (`const show = () => { ... }`) and a generator function are blocks of
+/// their own in JavaScript and TypeScript: with the cursor in one, its chunk is drawn, not
+/// the function around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn arrow_and_generator_functions_are_blocks() -> anyhow::Result<()> {
+    let text = "export function Page() {\n  const dispatch = useDispatch()\n\n  const showModal = () => {\n    console.log(\"show\")\n    dispatch(showPopup(ChangeUI))\n  }\n\n  const ids = function* () {\n    yield 1\n    yield 2\n  }\n\n  return <div onClick={showModal} />\n}\n";
+    let tsx = file(text, ".tsx")?;
+    let (mut app, _plugins) = app("{ chunk = { delay = 0 } }", &tsx).await?;
+    assert_eq!(
+        app.editor.documents().next().unwrap().language_name(),
+        Some("tsx")
+    );
+
+    // in the arrow function: lines 4 to 7
+    send_keys(&mut app, "5gg").await?;
+    let drawn = overlays(&app);
+    assert!(drawn.contains(&(4, 0, "╭".to_string())), "{drawn:?}");
+    assert!(drawn.contains(&(7, 0, "╰".to_string())), "{drawn:?}");
+    assert!(
+        drawn.iter().all(|(line, _, _)| (4..=7).contains(line)),
+        "{drawn:?}"
+    );
+
+    // in the generator function: lines 9 to 12
+    send_keys(&mut app, "10gg").await?;
+    let drawn = overlays(&app);
+    assert!(drawn.contains(&(9, 0, "╭".to_string())), "{drawn:?}");
+    assert!(drawn.contains(&(12, 0, "╰".to_string())), "{drawn:?}");
+    assert!(
+        drawn.iter().all(|(line, _, _)| (9..=12).contains(line)),
+        "{drawn:?}"
+    );
+
+    // on the `return` line: the component's function, lines 1 to 15 (not indented: a line
+    // down column 0 beside the lines between its braces)
+    send_keys(&mut app, "14gg").await?;
+    let drawn = overlays(&app);
+    assert!(drawn.contains(&(1, 0, "│".to_string())), "{drawn:?}");
+    assert!(drawn.contains(&(14, 0, "│".to_string())), "{drawn:?}");
+    assert!(
+        drawn.iter().all(|(line, col, _)| (1..=14).contains(line) && *col == 0),
+        "{drawn:?}"
+    );
+    Ok(())
+}
