@@ -12,11 +12,6 @@
 "constant.builtin" = { fg = "gray-9"}
 "constant.character.escape" = "light-2"
 "constant.numeric" = "gray-8"
-# minimal string colors
-# "string" = "gray-6"
-# "string.regexp" = "gray-7"
-# "string.special" = "gray-8"
-# some string colors shading
 "string" = "string"
 "string.regexp" = "string-regex"
 "string.special" = "string-special"
