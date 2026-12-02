@@ -139,7 +139,12 @@ Default settings (`[editor.explorer]` in your `config.toml`):
 |`show-hidden` | Show dotfiles (hidden files) | `false` |
 |`directories-first` | Sort directories before files in directory listings | `true` |
 |`git-status` | Mark changed files, and the folders that contain them, with their git status (see [Git status](#git-status-in-the-tree)) | `true` |
-|`indent-guides` | Draw the lines (`├─ └─ │`) that show the nesting of folders. Off: the tree is indented by two columns per level, without lines | `true` |
+|`indent-guides` | Draw the lines that show the nesting of folders. Off: the tree is indented by two columns per level, without lines | `true` |
+|`indent-guides-style` | How those lines are drawn: `light` (thin `│ ├ └`, two columns per level, none beside the top-level entries) or `full` (`│  ├─ └─`, three columns per level, on every row) | `light` |
+|`unsaved` | The glyph at the right of a file with unsaved changes, whose name also takes `ui.explorer.unsaved`; `""`: none | `"●"` |
+|`diagnostics` | Mark files with diagnostics of this severity or worse, and the folders that contain them, with the glyph of the worst one (`[icons.diagnostic]`): `hint`, `info`, `warning`, `error` or `disable` | `warning` |
+|`ignored` | Dim what the ignore files hide (`.gitignore`, `.ignore`, `.helix/ignore`, the global git excludes, as `[editor.file-picker]` reads them; `.git` too), and everything in an ignored folder, in `ui.explorer.ignored`; with the `[icons.vcs] ignored` glyph at its right when that is set | `true` |
+|`separator` | Draw the line between the pinned panel and the editor (`ui.explorer.border`). Off: its column is left in the panel's background, and can still be dragged to resize the panel | `true` |
 
 Example:
 
@@ -310,9 +315,30 @@ front while the search is still running). The tree starts under it with the fold
 rooted in. A panel too short for the box shows the folder (shortened from the start when
 it does not fit) on its first row instead, or the filter while there is one, with a blank
 row under it before the tree.
-The nesting of folders is drawn with the tree lines `├─`, `└─` and `│`, three columns per
-level; `indent-guides = false` turns the lines off and indents by two columns instead.
+The nesting of folders is drawn with thin lines, `├`, `└` and `│`, two columns per level,
+with none beside the top-level entries; `indent-guides-style = "full"` draws the older `├─`,
+`└─` and `│` lines on every row, three columns per level, and `indent-guides = false` turns
+the lines off and indents by two columns instead.
 Names that do not fit end in `…`.
+
+### What the rows show
+
+At the right of a row, left to right: the `unsaved` glyph for a file with unsaved changes,
+the glyph of its worst diagnostic (`[icons.diagnostic]`, in the severity's colour), then
+its git status. A folder shows the worst diagnostic of the files under it. A panel too narrow
+for all of them drops the unsaved and diagnostic glyphs first. Folders take
+`ui.explorer.directory` (their glyph `ui.explorer.directory.icon`), file icons their type's
+colour (set one with `[icons.mime] rs = { glyph = "", color = "#dea584" }`) or
+`ui.explorer.icon`, and what the ignore files hide is dimmed in `ui.explorer.ignored`.
+
+```toml
+[editor.explorer]
+indent-guides-style = "light"   # or "full": the older ├─ └─ lines
+unsaved = "●"                   # "" for none
+diagnostics = "warning"         # "hint", "info", "error" or "disable"
+ignored = true
+separator = true
+```
 
 ### Filtering
 
@@ -361,7 +387,7 @@ explorer and the quickfix panel hand them to the editor's keymap. For example:
   Without it, the separator uses `ui.virtual` and the frame `ui.popup.border`. For the frame,
   `[editor.gradient-borders]` has the highest priority: when enabled, the gradient is drawn and
   `ui.explorer.border` is not used.
-- `ui.explorer.tree`: the tree guide lines (`├─ └─ │`) on normal rows. Falls back to `ui.virtual`.
+- `ui.explorer.tree`: the tree guide lines (`│ ├ └`, or `├─ └─ │`) on normal rows. Falls back to `ui.virtual`.
 - `ui.explorer.tree.selected`: the same guide lines on the selected row. Falls back to the normal
   guide style over the selection highlight.
 - `ui.explorer.path`: the path from the root of the tree to the selected row: the root row, every
@@ -371,6 +397,15 @@ explorer and the quickfix panel hand them to the editor's keymap. For example:
 - `ui.explorer.marked`: the `●` and the names of the marked entries. Falls back to `ui.text.focus`.
 - `ui.explorer.clipboard`: the `→` / `+` in front of the entries cut or copied. Falls back to
   `ui.text.inactive`.
+- `ui.explorer.directory`: folder names (and glyphs). Falls back to `ui.text.directory`.
+- `ui.explorer.directory.icon`: folder glyphs. Falls back to `ui.explorer.directory`.
+- `ui.explorer.icon`: file icons without a colour of their own. Falls back to the text's colour.
+- `ui.explorer.ignored`: what the ignore files hide, name and icon (and the `[icons.vcs] ignored`
+  glyph). Falls back to `ui.text.inactive`.
+- `ui.explorer.unsaved`: the names of files with unsaved changes and their glyph. Falls back to
+  `warning`.
+- `ui.explorer.diagnostic.error` (`.warning`, `.info`, `.hint`): the diagnostic glyphs. Fall
+  back to `error`, `warning`, `info` and `hint`.
 
 ```toml
 "ui.explorer.border" = { fg = "#7aa2f7" }
@@ -379,6 +414,9 @@ explorer and the quickfix panel hand them to the editor's keymap. For example:
 "ui.explorer.path" = { bg = "#2a2f45" }
 "ui.explorer.marked" = { fg = "#e0af68", modifiers = ["bold"] }
 "ui.explorer.clipboard" = { fg = "#565f89" }
+"ui.explorer.directory" = { fg = "#7aa2f7" }
+"ui.explorer.ignored" = { fg = "#565f89" }
+"ui.explorer.unsaved" = { fg = "#e0af68" }
 ```
 
 ### Floating explorer

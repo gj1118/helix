@@ -24,9 +24,12 @@ use std::error::Error as _;
 use std::io;
 use std::path::{Component as PathComponent, Path, PathBuf};
 
+use helix_core::diagnostic::Severity;
 use helix_core::unicode::segmentation::UnicodeSegmentation;
 use helix_core::unicode::width::UnicodeWidthStr;
 use helix_core::Position;
+use helix_lsp::lsp;
+use helix_view::annotations::diagnostics::DiagnosticFilter;
 use helix_view::component_keys::Component as ComponentKeys;
 use helix_view::graphics::CursorKind;
 use helix_view::icons::ICONS;
@@ -37,8 +40,8 @@ use helix_view::{
     editor::{Action, CmdlineStyle, GradientBorderConfig, PointerShape},
     explorer::{
         copy_recursively, new_matcher, outermost, Entry, ExplorerClipboard, ExplorerSide,
-        FloatDrag, FloatGeometry, ScanOptions, Tree, TreeParams, FILTER_RESULT_LIMIT,
-        FILTER_SCAN_LIMIT,
+        FloatDrag, FloatGeometry, IndentGuidesStyle, ScanOptions, Tree, TreeParams,
+        FILTER_RESULT_LIMIT, FILTER_SCAN_LIMIT,
     },
     graphics::{Color, Rect, Style},
     Editor,
@@ -1939,15 +1942,21 @@ impl Explorer {
     // Rendering
     // --------------------------------------------------------------------
 
-    /// What comes before an entry. With `guides`, three columns per level: the lines of the
-    /// folders that continue (`│  `) and the branch of the entry (`├─ `/`└─ `). Without,
-    /// two blank columns per level.
-    fn prefix(tree: &Tree, entry: &Entry, guides: bool) -> String {
+    /// What comes before an entry. With `guides`, the lines of the folders that continue and
+    /// the branch of the entry: in the `full` style three columns per level (`│  `, then
+    /// `├─ `/`└─ `); in the `light` style a column, then two per level below the top one
+    /// (`│ `, then `├ `/`└ `), the top-level entries having no lines. Without, two blank
+    /// columns per level.
+    fn prefix(tree: &Tree, entry: &Entry, guides: bool, style: IndentGuidesStyle) -> String {
         if entry.depth == 0 {
             return String::new();
         }
         if !guides {
             return "  ".repeat(entry.depth as usize);
+        }
+        let light = style == IndentGuidesStyle::Light;
+        if light && entry.depth == 1 {
+            return " ".to_string();
         }
         // Every ancestor directory between root and entry (excluding the
         // root itself), nearest last.
@@ -1961,6 +1970,19 @@ impl Explorer {
             cur = parent.parent();
         }
         let mut prefix = String::with_capacity((entry.depth as usize + 1) * 3 * 3);
+        if light {
+            // the top-level folder has no line: its column is the one under the root
+            prefix.push(' ');
+            for ancestor in ancestors.iter().rev().skip(1) {
+                prefix.push_str(if tree.is_last_child(ancestor) {
+                    "  "
+                } else {
+                    "│ "
+                });
+            }
+            prefix.push_str(if entry.is_last { "└ " } else { "├ " });
+            return prefix;
+        }
         for ancestor in ancestors.iter().rev() {
             if tree.is_last_child(ancestor) {
                 prefix.push_str("   "); // ancestor branch ended here
@@ -2716,10 +2738,17 @@ impl Component for Explorer {
                 };
                 if sep_x < area.width {
                     self.separator = Some(sep_x);
+                    // Without the line (`separator = false`) the column is the panel's
+                    // background: it can still be dragged to resize the panel.
+                    let (symbol, style) = if cx.editor.config().explorer.separator {
+                        ("│", border_style)
+                    } else {
+                        (" ", background_style)
+                    };
                     for y in 0..rect.height {
                         surface[(sep_x, rect.y + y)]
-                            .set_symbol("│")
-                            .set_style(border_style);
+                            .set_symbol(symbol)
+                            .set_style(style);
                     }
                 }
             }
@@ -2799,7 +2828,25 @@ impl Component for Explorer {
         let mime = icons.mime();
         let show_icons = cx.editor.config().explorer.icons;
         let guides = cx.editor.config().explorer.indent_guides;
+        let guides_style = cx.editor.config().explorer.indent_guides_style;
         let show_git = cx.editor.config().explorer.git_status;
+        let unsaved_glyph = cx.editor.config().explorer.unsaved.clone();
+        // The files with unsaved changes, and the worst diagnostic of each file and folder.
+        let unsaved: std::collections::HashSet<PathBuf> = if unsaved_glyph.is_empty() {
+            Default::default()
+        } else {
+            cx.editor
+                .documents()
+                .filter(|doc| doc.is_modified())
+                .filter_map(|doc| doc.path().map(Path::to_path_buf))
+                .collect()
+        };
+        let severities = diagnostic_severities(
+            cx.editor,
+            self.tree.root(),
+            cx.editor.config().explorer.diagnostics,
+        );
+        let looks = RowLooks::new(&cx.editor.theme, dir_style);
         let path = PathInfo::new(self.tree.visible(), self.cursor);
         let marked_style = explorer_marked_style(&cx.editor.theme);
         let clipboard_style = explorer_clipboard_style(&cx.editor.theme);
@@ -2868,7 +2915,22 @@ impl Component for Explorer {
                     )
                 });
             let marked = !entry.is_parent && marks.contains(&entry.path);
+            let is_unsaved = !entry.is_dir && unsaved.contains(&entry.path);
+            // What the ignore files hide is dimmed, a file with unsaved changes stands out:
+            // its name and icon (a plugin's colour of the name still wins).
+            let tint = if is_unsaved {
+                Some(looks.unsaved)
+            } else if entry.is_ignored {
+                Some(looks.ignored)
+            } else {
+                None
+            };
+            let tinted = |style: Style| match tint {
+                Some(tint) => style.patch(tint),
+                None => style,
+            };
             let name_spans = |base: Style| -> Vec<Span<'static>> {
+                let base = tinted(base);
                 let base = match name_color {
                     Some(color) => base.patch(color),
                     None => base,
@@ -2889,7 +2951,7 @@ impl Component for Explorer {
             // The guide prefix is one 3-column block per ancestor level, then the branch of
             // the entry itself. Only the path rows (the ancestors and the cursor) are
             // highlighted: sibling rows keep their guide lines even where they share one.
-            let prefix = Self::prefix(&self.tree, entry, guides);
+            let prefix = Self::prefix(&self.tree, entry, guides, guides_style);
             if guides {
                 // The guides of the selected row are `ui.explorer.tree.selected`, over the
                 // selection: the selected row is one highlight, not the path's.
@@ -2925,18 +2987,22 @@ impl Component for Explorer {
                     mime.directory()
                 };
                 if let Some(glyph) = glyph {
-                    spans.push(Span::styled(format!("{glyph} "), dir_style));
+                    spans.push(Span::styled(
+                        format!("{glyph} "),
+                        tinted(looks.directory_icon),
+                    ));
                 }
-                spans.extend(name_spans(dir_style));
+                spans.extend(name_spans(looks.directory));
             } else if let Some(icon) = mime
                 .get(Some(&entry.path), Some(entry.name.as_str()))
                 .filter(|_| show_icons)
             {
-                let mut style = Style::default().fg(Color::Reset);
-                if let Some(color) = icon.color() {
-                    style = style.fg(color);
-                }
-                spans.push(Span::styled(format!("{} ", icon.glyph()), style));
+                // the icon's own colour, else the theme's for icons without one
+                let style = match icon.color() {
+                    Some(color) => Style::default().fg(color),
+                    None => looks.icon,
+                };
+                spans.push(Span::styled(format!("{} ", icon.glyph()), tinted(style)));
                 spans.extend(name_spans(text_style));
             } else {
                 spans.extend(name_spans(text_style));
@@ -2953,22 +3019,57 @@ impl Component for Explorer {
                 ));
             }
 
-            // Changed files are marked at the right edge, outside of what the name may take.
-            let marker = if !show_git || entry.is_parent || entry.depth == 0 {
-                None
-            } else if entry.is_dir {
-                self.git
-                    .folder(&entry.path)
-                    .map(|kind| ("•".to_string(), marker_style(&cx.editor.theme, kind)))
-            } else {
-                self.git
-                    .file(&entry.path)
-                    .map(|kind| (change_marker(kind), marker_style(&cx.editor.theme, kind)))
+            // At the right edge, outside of what the name may take: unsaved changes, the
+            // worst diagnostic, then the git status (or that the ignore files hide it).
+            let mut markers: Vec<(String, Style)> = Vec::new();
+            if !entry.is_parent && entry.depth > 0 {
+                if is_unsaved {
+                    markers.push((unsaved_glyph.clone(), looks.unsaved));
+                }
+                if let Some(&severity) = severities.get(&entry.path) {
+                    let diagnostic = icons.diagnostic();
+                    let glyph = match severity {
+                        Severity::Error => diagnostic.error(),
+                        Severity::Warning => diagnostic.warning(),
+                        Severity::Info => diagnostic.info(),
+                        Severity::Hint => diagnostic.hint(),
+                    };
+                    markers.push((
+                        glyph.to_string(),
+                        looks.severity(&cx.editor.theme, severity),
+                    ));
+                }
+                let git = if !show_git {
+                    None
+                } else if entry.is_dir {
+                    self.git
+                        .folder(&entry.path)
+                        .map(|kind| ("•".to_string(), marker_style(&cx.editor.theme, kind)))
+                } else {
+                    self.git
+                        .file(&entry.path)
+                        .map(|kind| (change_marker(kind), marker_style(&cx.editor.theme, kind)))
+                };
+                let ignored_glyph = icons.vcs().ignored();
+                match git {
+                    Some(git) => markers.push(git),
+                    None if entry.is_ignored && !ignored_glyph.is_empty() => {
+                        markers.push((ignored_glyph.to_string(), looks.ignored))
+                    }
+                    None => {}
+                }
             }
-            // Not for a panel so narrow that the marker would be all there is.
-            .filter(|(text, _)| rows_area.width as usize > text.width() + 6);
-            let marker_width = marker.as_ref().map_or(0, |(text, _)| text.width() + 1);
-            // The plugins' texts at the right of the row, left of the marker; the first
+            markers.retain(|(text, _)| !text.is_empty());
+            let width_of = |markers: &[(String, Style)]| -> usize {
+                markers.iter().map(|(text, _)| text.width() + 1).sum()
+            };
+            // Not for a panel so narrow that the markers would be all there is: the git one
+            // (the rightmost) is kept longest.
+            while !markers.is_empty() && rows_area.width as usize <= width_of(&markers) + 6 {
+                markers.remove(0);
+            }
+            let marker_width = width_of(&markers);
+            // The plugins' texts at the right of the row, left of the markers; the first
             // ones that fit.
             let mut right_texts: Vec<(String, Style)> = Vec::new();
             let mut right_width = 0;
@@ -2987,7 +3088,7 @@ impl Component for Explorer {
                     ),
                 ));
             }
-            let name_width = if marker.is_none() && right_texts.is_empty() {
+            let name_width = if markers.is_empty() && right_texts.is_empty() {
                 rows_area.width as usize
             } else {
                 rows_area.width as usize - marker_width - right_width - 1
@@ -3003,9 +3104,9 @@ impl Component for Explorer {
                 surface.set_string(x, y, &text, style);
                 x += text.width() as u16 + 1;
             }
-            if let Some((text, style)) = marker {
-                let marker_x = rows_area.right() - text.width() as u16 - 1;
-                surface.set_string(marker_x, y, &text, style);
+            for (text, style) in markers {
+                surface.set_string(x, y, &text, style);
+                x += text.width() as u16 + 1;
             }
         }
 
@@ -3035,6 +3136,119 @@ fn explorer_border_style(
     fallback: helix_view::graphics::Style,
 ) -> helix_view::graphics::Style {
     theme.try_get("ui.explorer.border").unwrap_or(fallback)
+}
+
+/// The theme's looks of the rows: folders, icons, what the ignore files hide, unsaved files
+/// and diagnostics. Only the colour and the modifiers of the tints are taken: a row keeps its
+/// own background (the selection's, the path's).
+struct RowLooks {
+    /// Folder names: `ui.explorer.directory`, else `ui.text.directory`.
+    directory: Style,
+    /// Folder glyphs: `ui.explorer.directory.icon`, else the folder names'.
+    directory_icon: Style,
+    /// File icons without a colour of their own: `ui.explorer.icon`, else the text's.
+    icon: Style,
+    /// What the ignore files hide: `ui.explorer.ignored`, else `ui.text.inactive`.
+    ignored: Style,
+    /// Files with unsaved changes and their marker: `ui.explorer.unsaved`, else `warning`.
+    unsaved: Style,
+}
+
+impl RowLooks {
+    fn new(theme: &helix_view::Theme, dir_style: Style) -> Self {
+        let directory = theme
+            .try_get_exact("ui.explorer.directory")
+            .unwrap_or(dir_style);
+        Self {
+            directory,
+            directory_icon: theme
+                .try_get_exact("ui.explorer.directory.icon")
+                .unwrap_or(directory),
+            icon: theme
+                .try_get_exact("ui.explorer.icon")
+                .map(tint)
+                .unwrap_or_else(|| Style::default().fg(Color::Reset)),
+            ignored: tint(
+                theme
+                    .try_get_exact("ui.explorer.ignored")
+                    .unwrap_or_else(|| theme.get("ui.text.inactive")),
+            ),
+            unsaved: tint(
+                theme
+                    .try_get_exact("ui.explorer.unsaved")
+                    .unwrap_or_else(|| theme.get("warning")),
+            ),
+        }
+    }
+
+    /// A diagnostic's marker: `ui.explorer.diagnostic.<severity>`, else `error`, `warning`,
+    /// `info` or `hint`.
+    fn severity(&self, theme: &helix_view::Theme, severity: Severity) -> Style {
+        let name = match severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+            Severity::Hint => "hint",
+        };
+        tint(
+            theme
+                .try_get_exact(&format!("ui.explorer.diagnostic.{name}"))
+                .unwrap_or_else(|| theme.get(name)),
+        )
+    }
+}
+
+/// `style`'s colour and modifiers, without a background.
+fn tint(style: Style) -> Style {
+    Style {
+        bg: None,
+        underline_color: None,
+        ..style
+    }
+}
+
+/// The worst diagnostic of each file under `root` with one of `filter`'s severity or worse,
+/// and of each folder between it and the root.
+fn diagnostic_severities(
+    editor: &Editor,
+    root: &Path,
+    filter: DiagnosticFilter,
+) -> std::collections::HashMap<PathBuf, Severity> {
+    let mut worst = std::collections::HashMap::new();
+    let DiagnosticFilter::Enable(least) = filter else {
+        return worst;
+    };
+    for (uri, diagnostics) in &editor.diagnostics {
+        let Some(path) = uri.as_path().filter(|path| path.starts_with(root)) else {
+            continue;
+        };
+        let Some(severity) = diagnostics
+            .iter()
+            .filter_map(|(diagnostic, _)| match diagnostic.severity? {
+                lsp::DiagnosticSeverity::ERROR => Some(Severity::Error),
+                lsp::DiagnosticSeverity::WARNING => Some(Severity::Warning),
+                lsp::DiagnosticSeverity::INFORMATION => Some(Severity::Info),
+                lsp::DiagnosticSeverity::HINT => Some(Severity::Hint),
+                _ => None,
+            })
+            .max()
+            .filter(|severity| *severity >= least)
+        else {
+            continue;
+        };
+        let mut at = Some(path);
+        while let Some(path) = at.filter(|path| *path != root) {
+            match worst.get(path) {
+                // so have the folders above
+                Some(&known) if known >= severity => break,
+                _ => {
+                    worst.insert(path.to_path_buf(), severity);
+                }
+            }
+            at = path.parent();
+        }
+    }
+    worst
 }
 
 /// Style of the marked entries' glyph and names: `ui.explorer.marked`, else

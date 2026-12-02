@@ -357,11 +357,17 @@ These scopes are used for theming the editor interface:
 | `ui.popup.title`                  | The title in the border of pickers and the command line popup. Without it, plain borders draw the title in the border's style; gradient borders in the gradient's colors, or in `ui.text` where those would be hard to read on the background (light themes) |
 | `ui.popup.border`                 | Border color of pickers, previews, the explorer, popups (hover, signature help, completion documentation), notifications and the cmdline when `gradient-borders` is off. Falls back to the foreground of `ui.window`, then `ui.text`; only the foreground is used |
 | `ui.explorer.border`              | The separator of a pinned explorer and the frame of the floating explorer. Falls back to `ui.virtual` for the separator and `ui.popup.border` for the frame. Ignored for the frame while `[editor.gradient-borders]` is enabled |
-| `ui.explorer.tree`                | Tree guide lines (`├─ └─ │`) of the explorer on normal rows. Falls back to `ui.virtual` |
+| `ui.explorer.tree`                | Tree guide lines (`│ ├ └`, or `├─ └─ │`) of the explorer on normal rows. Falls back to `ui.virtual` |
 | `ui.explorer.tree.selected`       | Tree guide lines of the explorer on the selected row. Falls back to the normal guide style over the selection highlight |
 | `ui.explorer.path`                | The path from the root of the explorer to the selected row: the root row, the ancestor rows and the selected row, with their own guide lines. Sibling rows are not highlighted. Falls back to `ui.cursorline.primary`, then to `ui.selection`, so the selected row stands out |
 | `ui.explorer.marked`              | The `●` and the names of the explorer's marked entries. Falls back to `ui.text.focus` |
 | `ui.explorer.clipboard`           | The `→` (to move) / `+` (to copy) in front of the entries in the explorer's clipboard. Falls back to `ui.text.inactive` |
+| `ui.explorer.directory`           | Folder names (and glyphs) in the explorer. Falls back to `ui.text.directory` |
+| `ui.explorer.directory.icon`      | Folder glyphs in the explorer. Falls back to `ui.explorer.directory` |
+| `ui.explorer.icon`                | File icons in the explorer without a colour of their own. Falls back to the text's colour |
+| `ui.explorer.ignored`             | What the ignore files hide in the explorer: name, icon and the `[icons.vcs] ignored` glyph. Falls back to `ui.text.inactive` |
+| `ui.explorer.unsaved`             | Names of files with unsaved changes in the explorer, and their glyph. Falls back to `warning` |
+| `ui.explorer.diagnostic.error`    | The explorer's diagnostic glyphs (also `.warning`, `.info`, `.hint`). Fall back to `error`, `warning`, `info` and `hint` |
 | `ui.picker.header`                | Header row area in pickers with multiple columns                                               |
 | `ui.picker.header.column`         | Column names in pickers with multiple columns                                                  |
 | `ui.picker.header.column.active`  | The column name in pickers with multiple columns where the cursor is entering into.            |

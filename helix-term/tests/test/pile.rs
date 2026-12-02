@@ -1092,7 +1092,9 @@ async fn arrow_and_generator_functions_are_blocks() -> anyhow::Result<()> {
     assert!(drawn.contains(&(1, 0, "│".to_string())), "{drawn:?}");
     assert!(drawn.contains(&(14, 0, "│".to_string())), "{drawn:?}");
     assert!(
-        drawn.iter().all(|(line, col, _)| (1..=14).contains(line) && *col == 0),
+        drawn
+            .iter()
+            .all(|(line, col, _)| (1..=14).contains(line) && *col == 0),
         "{drawn:?}"
     );
     Ok(())
