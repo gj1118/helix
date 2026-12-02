@@ -61,13 +61,49 @@ const PANEL_WIDTH: usize = 30;
 
 /// The explorer's rows (the panel, without the editor beside it), after expanding `sub`.
 async fn explorer_rows(explorer_config: &str) -> anyhow::Result<Vec<String>> {
+    Ok(panel_with(explorer_config, "", |_, _| {}).await?.rows)
+}
+
+/// What the screen shows with the explorer open on [`repo`] and `sub` expanded: the panel's
+/// rows, the whole screen's, and the colour of each cell.
+struct Panel {
+    rows: Vec<String>,
+    screen: Vec<String>,
+    fg: Vec<Vec<helix_view::graphics::Color>>,
+}
+
+impl Panel {
+    /// The colour of the first cell of `needle` on the first row with `on`.
+    fn fg(&self, on: &str, needle: &str) -> helix_view::graphics::Color {
+        let y = self
+            .rows
+            .iter()
+            .position(|row| row.contains(on))
+            .unwrap_or_else(|| panic!("no row with {on}:\n{}", self.rows.join("\n")));
+        self.fg[y][column(&self.rows[y][..], needle)]
+    }
+}
+
+/// [`explorer_rows`] with `theme` (TOML, none when empty) and `prepare` run on the app and the
+/// repository before the explorer opens.
+async fn panel_with(
+    explorer_config: &str,
+    theme: &str,
+    prepare: impl FnOnce(&mut Application, &std::path::Path),
+) -> anyhow::Result<Panel> {
     let (_dir, root) = repo()?;
     let mut app = helpers::AppBuilder::new()
         .with_config(config(explorer_config))
         .build()?;
+    if !theme.is_empty() {
+        // (the editor needs a selection's style)
+        let theme = format!("\"ui.selection\" = {{ bg = \"#333333\" }}\n{theme}");
+        app.editor.theme = helix_view::Theme::from(toml::from_str::<toml::Value>(&theme)?);
+    }
+    prepare(&mut app, &root);
     open_explorer(&mut app, &root);
 
-    let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rows = std::sync::Arc::new(std::sync::Mutex::new(None));
     let out = rows.clone();
     test_key_sequences(
         &mut app,
@@ -90,19 +126,27 @@ async fn explorer_rows(explorer_config: &str) -> anyhow::Result<Vec<String>> {
             (
                 Some("l"),
                 Some(&move |app| {
-                    *out.lock().unwrap() = app
-                        .rendered_rows()
+                    let screen = app.rendered_rows();
+                    let rows = screen
                         .iter()
                         .map(|row| row.chars().take(PANEL_WIDTH).collect::<String>())
                         .collect();
+                    let fg = (0..screen.len() as u16)
+                        .map(|y| {
+                            (0..PANEL_WIDTH as u16)
+                                .map(|x| app.rendered_fg(x, y))
+                                .collect()
+                        })
+                        .collect();
+                    *out.lock().unwrap() = Some(Panel { rows, screen, fg });
                 }),
             ),
         ],
         false,
     )
     .await?;
-    let rows = rows.lock().unwrap().clone();
-    Ok(rows)
+    let panel = rows.lock().unwrap().take().expect("the panel was drawn");
+    Ok(panel)
 }
 
 fn row<'a>(rows: &'a [String], needle: &str) -> &'a str {
@@ -138,9 +182,38 @@ async fn git_status_can_be_turned_off() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// By default the lines are light: none beside the top-level entries (a column in from the
+/// root), then two columns per level with thin lines.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tree_has_lines_and_room_under_the_header() -> anyhow::Result<()> {
     let rows = explorer_rows("").await?;
+    let text = rows.join("\n");
+
+    assert!(row(&rows, "sub").starts_with(" sub"), "{text}");
+    assert!(row(&rows, "b.txt").starts_with(" └ b.txt"), "{text}");
+    assert!(row(&rows, "new.txt").starts_with(" new.txt"), "{text}");
+    let sub = column(row(&rows, "sub"), "sub");
+    let nested = column(row(&rows, "b.txt"), "b.txt");
+    assert_eq!(nested - sub, 2, "{text}");
+    for glyph in ['├', '─'] {
+        assert!(
+            !rows.iter().any(|row| row.chars().any(|c| c == glyph)),
+            "{glyph} in the panel:\n{text}"
+        );
+    }
+
+    // the filter box on the first three rows, the tree right under it
+    assert!(rows[0].contains(" Explorer "), "{text}");
+    assert!(rows[1].contains("> "), "{text}");
+    assert!(rows[3].starts_with("..."), "the parent row first:\n{text}");
+    assert!(rows[4].starts_with(".tmp"), "then the root:\n{text}");
+    Ok(())
+}
+
+/// `indent-guides-style = "full"`: three columns per level, a line on every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_full_lines_are_a_setting() -> anyhow::Result<()> {
+    let rows = explorer_rows("indent-guides-style = \"full\"").await?;
     let text = rows.join("\n");
 
     // three columns per level, with the lines of the tree
@@ -290,7 +363,7 @@ async fn the_selected_row_has_its_own_guide_style() -> anyhow::Result<()> {
     use helix_view::graphics::Color;
     let (_dir, root) = repo()?;
     let mut app = helpers::AppBuilder::new()
-        .with_config(config("git-status = false"))
+        .with_config(config("git-status = false\nindent-guides-style = \"full\""))
         .build()?;
     app.editor.theme = helix_view::Theme::from(toml::from_str::<toml::Value>(
         r##"
@@ -1848,5 +1921,222 @@ async fn the_explorer_actions_are_commands() -> anyhow::Result<()> {
     );
     send_keys(&mut app, "made.txt<ret>").await?;
     assert!(root.join("made.txt").is_file());
+    Ok(())
+}
+
+/// A file with unsaved changes has the `unsaved` glyph at its right, left of its git status,
+/// and its name and glyph in `ui.explorer.unsaved`. The glyph is a setting; `""` is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_with_unsaved_changes_are_marked() -> anyhow::Result<()> {
+    use helix_core::{Selection, Transaction};
+    use helix_view::graphics::Color;
+    fn edit(app: &mut Application, root: &std::path::Path) {
+        app.editor
+            .open(&root.join("a.txt"), helix_view::editor::Action::Replace)
+            .unwrap();
+        let (view, doc) = helix_view::current!(app.editor);
+        let edit = Transaction::insert(doc.text(), &Selection::point(0), "x".into());
+        doc.apply(&edit, view.id);
+        assert!(doc.is_modified());
+    }
+    let theme = r##""ui.explorer.unsaved" = { fg = "#ff8800" }"##;
+    let orange = Color::Rgb(0xff, 0x88, 0x00);
+
+    let panel = panel_with("", theme, edit).await?;
+    let text = panel.rows.join("\n");
+    assert!(
+        row(&panel.rows, "a.txt").trim_end().ends_with("● M"),
+        "{text}"
+    );
+    assert_eq!(panel.fg("a.txt", "●"), orange, "{text}");
+    assert_eq!(panel.fg("a.txt", "a.txt"), orange, "{text}");
+    // the others are not
+    assert!(!row(&panel.rows, "new.txt").contains('●'), "{text}");
+    assert_ne!(panel.fg("new.txt", "new.txt"), orange, "{text}");
+
+    // (without git status from here: these do not wait for it)
+    let panel = panel_with("git-status = false\nunsaved = \"*\"", theme, edit).await?;
+    let text = panel.rows.join("\n");
+    assert!(
+        row(&panel.rows, "a.txt").trim_end().ends_with('*'),
+        "{text}"
+    );
+
+    let panel = panel_with("git-status = false\nunsaved = \"\"", theme, edit).await?;
+    let text = panel.rows.join("\n");
+    let a = row(&panel.rows, "a.txt").trim_end();
+    assert!(a.ends_with("a.txt") && !a.contains('●'), "{text}");
+    assert_ne!(panel.fg("a.txt", "a.txt"), orange, "{text}");
+    Ok(())
+}
+
+/// Files with diagnostics of the `diagnostics` severity or worse have the glyph of their
+/// worst one at their right (left of the git status), as have the folders they are in, in
+/// the colour of the severity.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_with_diagnostics_and_their_folders_are_marked() -> anyhow::Result<()> {
+    use helix_core::diagnostic::DiagnosticProvider;
+    use helix_lsp::lsp::{Diagnostic, DiagnosticSeverity};
+    use helix_view::graphics::Color;
+    fn diagnose(app: &mut Application, root: &std::path::Path) {
+        let provider = DiagnosticProvider::Lsp {
+            server_id: helix_lsp::LanguageServerId::default(),
+            identifier: None,
+        };
+        let diagnostic = |severity| {
+            (
+                Diagnostic {
+                    severity: Some(severity),
+                    message: "x".into(),
+                    ..Default::default()
+                },
+                provider.clone(),
+            )
+        };
+        app.editor.diagnostics.insert(
+            helix_core::Uri::from(root.join("sub/b.txt")),
+            vec![
+                diagnostic(DiagnosticSeverity::WARNING),
+                diagnostic(DiagnosticSeverity::ERROR),
+            ],
+        );
+        app.editor.diagnostics.insert(
+            helix_core::Uri::from(root.join("a.txt")),
+            vec![diagnostic(DiagnosticSeverity::HINT)],
+        );
+    }
+    let theme = r##""error" = { fg = "#ff0000" }
+"ui.explorer.diagnostic.hint" = { fg = "#00ff00" }"##;
+
+    // warnings and errors by default: the worst one, on the file and its folder
+    let panel = panel_with("", theme, diagnose).await?;
+    let text = panel.rows.join("\n");
+    assert!(
+        row(&panel.rows, "b.txt").trim_end().ends_with("■ M"),
+        "{text}"
+    );
+    assert!(
+        row(&panel.rows, "sub").trim_end().ends_with("■ •"),
+        "{text}"
+    );
+    assert_eq!(panel.fg("b.txt", "■"), Color::Rgb(255, 0, 0), "{text}");
+    assert!(!row(&panel.rows, "a.txt").contains('○'), "{text}");
+
+    // down to hints
+    // (without git status from here: these do not wait for it)
+    let panel = panel_with(
+        "git-status = false\ndiagnostics = \"hint\"",
+        theme,
+        diagnose,
+    )
+    .await?;
+    let text = panel.rows.join("\n");
+    assert!(
+        row(&panel.rows, "a.txt").trim_end().ends_with('○'),
+        "{text}"
+    );
+    assert_eq!(panel.fg("a.txt", "○"), Color::Rgb(0, 255, 0), "{text}");
+
+    // none
+    let panel = panel_with(
+        "git-status = false\ndiagnostics = \"disable\"",
+        theme,
+        diagnose,
+    )
+    .await?;
+    let text = panel.rows.join("\n");
+    assert!(!text.contains('■'), "{text}");
+    Ok(())
+}
+
+/// What the ignore files hide (and what is in an ignored folder) is dimmed: its name in
+/// `ui.explorer.ignored`. `ignored = false` leaves it as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_entries_are_dimmed() -> anyhow::Result<()> {
+    use helix_view::graphics::Color;
+    fn ignore(_: &mut Application, root: &std::path::Path) {
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("target/app"), "").unwrap();
+        std::fs::write(root.join("trace.log"), "").unwrap();
+    }
+    let theme = r##""ui.explorer.ignored" = { fg = "#555555" }"##;
+    let grey = Color::Rgb(0x55, 0x55, 0x55);
+
+    let panel = panel_with("", theme, ignore).await?;
+    let text = panel.rows.join("\n");
+    assert_eq!(panel.fg("target", "target"), grey, "{text}");
+    assert_eq!(panel.fg("trace.log", "trace.log"), grey, "{text}");
+    assert_ne!(panel.fg("a.txt", "a.txt"), grey, "{text}");
+    assert_ne!(panel.fg("sub", "sub"), grey, "{text}");
+    // an ignored file is not untracked
+    assert!(
+        !row(&panel.rows, "trace.log").trim_end().ends_with('?'),
+        "{text}"
+    );
+
+    let panel = panel_with("ignored = false", theme, ignore).await?;
+    let text = panel.rows.join("\n");
+    assert_ne!(panel.fg("target", "target"), grey, "{text}");
+    assert_ne!(panel.fg("trace.log", "trace.log"), grey, "{text}");
+    Ok(())
+}
+
+/// Folder names are in `ui.explorer.directory`, else `ui.text.directory`.
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_take_the_theme_colour() -> anyhow::Result<()> {
+    use helix_view::graphics::Color;
+    let panel = panel_with(
+        "",
+        r##""ui.text.directory" = { fg = "#123456" }
+"ui.explorer.directory" = { fg = "#00aaff" }"##,
+        |_, _| {},
+    )
+    .await?;
+    let text = panel.rows.join("\n");
+    assert_eq!(
+        panel.fg("sub", "sub"),
+        Color::Rgb(0x00, 0xaa, 0xff),
+        "{text}"
+    );
+    assert_ne!(
+        panel.fg("a.txt", "a.txt"),
+        Color::Rgb(0x00, 0xaa, 0xff),
+        "{text}"
+    );
+
+    let panel = panel_with(
+        "",
+        r##""ui.text.directory" = { fg = "#123456" }"##,
+        |_, _| {},
+    )
+    .await?;
+    let text = panel.rows.join("\n");
+    assert_eq!(
+        panel.fg("sub", "sub"),
+        Color::Rgb(0x12, 0x34, 0x56),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// The line between the pinned panel and the editor is drawn by default; `separator = false`
+/// leaves its column blank.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_separator_is_a_setting() -> anyhow::Result<()> {
+    let separator = |panel: &Panel| -> Vec<char> {
+        panel
+            .screen
+            .iter()
+            .map(|row| row.chars().nth(PANEL_WIDTH).unwrap_or(' '))
+            .collect()
+    };
+    let panel = panel_with("", "", |_, _| {}).await?;
+    let column = separator(&panel);
+    assert!(column[..10].iter().all(|c| *c == '│'), "{column:?}");
+
+    let panel = panel_with("separator = false", "", |_, _| {}).await?;
+    let column = separator(&panel);
+    assert!(column[..10].iter().all(|c| *c == ' '), "{column:?}");
     Ok(())
 }

@@ -35,6 +35,17 @@ pub enum ExplorerSide {
     Floating,
 }
 
+/// How the lines that show the nesting of folders are drawn (`indent-guides-style`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndentGuidesStyle {
+    /// Two columns per level, thin lines (`│ ├ └`), none beside the top-level entries.
+    #[default]
+    Light,
+    /// Three columns per level (`│  ├─ └─`), on every row.
+    Full,
+}
+
 /// Configuration of the explorer panel (`[editor.explorer]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -72,9 +83,27 @@ pub struct ExplorerConfig {
     /// Mark changed files (and the folders that contain them) with their git status.
     /// Defaults to `true`.
     pub git_status: bool,
-    /// Draw the lines (`├─ └─ │`) that show the nesting of folders. Without them the tree is
-    /// indented by two columns per level. Defaults to `true`.
+    /// Draw the lines that show the nesting of folders. Without them the tree is indented by
+    /// two columns per level. Defaults to `true`.
     pub indent_guides: bool,
+    /// How those lines are drawn: `light` (thin `│ ├ └`, two columns per level, none beside
+    /// the top-level entries) or `full` (`│  ├─ └─`, three columns per level). Defaults to
+    /// `light`.
+    pub indent_guides_style: IndentGuidesStyle,
+    /// The glyph at the right of a file with unsaved changes (its name takes
+    /// `ui.explorer.unsaved` too); `""`: none. Defaults to `"●"`.
+    pub unsaved: String,
+    /// Mark files with diagnostics of this severity or worse (and the folders that contain
+    /// them) with the glyph of the worst one (`[icons.diagnostic]`): `"hint"`, `"info"`,
+    /// `"warning"`, `"error"` or `"disable"`. Defaults to `"warning"`.
+    pub diagnostics: crate::annotations::diagnostics::DiagnosticFilter,
+    /// Dim the entries the ignore files hide (`.gitignore`, `.ignore`, `.git` itself...,
+    /// as `[editor.file-picker]` reads them), in `ui.explorer.ignored`, with
+    /// `[icons.vcs] ignored` at their right when it is set. Defaults to `true`.
+    pub ignored: bool,
+    /// Draw the line between the pinned panel and the editor (`ui.explorer.border`).
+    /// Without it the column is left in the panel's background. Defaults to `true`.
+    pub separator: bool,
     /// Close the pinned panel when a file is opened from it (`l`/Enter, `v`/`s`, a double
     /// click), like nvim-tree's `quit_on_open`. The floating window always closes. Defaults
     /// to `false`: the panel stays, the keyboard goes to the file.
@@ -98,6 +127,13 @@ impl Default for ExplorerConfig {
             directories_first: true,
             git_status: true,
             indent_guides: true,
+            indent_guides_style: IndentGuidesStyle::Light,
+            unsaved: "●".to_string(),
+            diagnostics: crate::annotations::diagnostics::DiagnosticFilter::Enable(
+                helix_core::diagnostic::Severity::Warning,
+            ),
+            ignored: true,
+            separator: true,
             close_on_open: false,
         }
     }
@@ -302,6 +338,8 @@ pub struct TreeParams {
     pub show_hidden: bool,
     pub directories_first: bool,
     pub scan: ScanOptions,
+    /// Find which entries the ignore files (`scan`'s) hide, when listing folders.
+    pub mark_ignored: bool,
 }
 
 /// Which ignore files the filter's recursive scan honors. Mirrors the file
@@ -347,6 +385,7 @@ impl TreeParams {
             show_hidden: state.show_hidden(config),
             directories_first: config.directories_first,
             scan: ScanOptions::default(),
+            mark_ignored: config.ignored,
         }
     }
 
@@ -380,6 +419,9 @@ pub struct Entry {
     pub is_parent: bool,
     /// Directories only: nothing (that would be listed) inside.
     pub is_empty: bool,
+    /// Hidden by the ignore files (`.gitignore`, ...) or inside such a folder, or `.git`
+    /// (only found with [`TreeParams::mark_ignored`]).
+    pub is_ignored: bool,
 }
 
 #[derive(Debug)]
@@ -392,6 +434,8 @@ struct Child {
     /// Directories only: whether it has nothing to list, as of the time its
     /// parent was loaded.
     is_empty: bool,
+    /// See [`Entry::is_ignored`].
+    is_ignored: bool,
 }
 
 #[derive(Debug)]
@@ -1150,7 +1194,36 @@ impl Tree {
         self.filter.is_some() && self.scan_rx.is_some()
     }
 
+    /// Whether the listed folder `path` was found ignored (see [`Entry::is_ignored`]).
+    fn is_ignored_dir(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        [self.active_dirs(), &self.dirs]
+            .into_iter()
+            .filter_map(|dirs| dirs.get(parent))
+            .flat_map(|dir| dir.children.iter())
+            .find(|child| child.path == path)
+            .is_some_and(|child| child.is_ignored)
+    }
+
     fn load_children(&self, dir: &Path, params: TreeParams) -> io::Result<Vec<Child>> {
+        // What the ignore files hide: all of an ignored folder, else what a walk of the
+        // folder's own entries leaves out (nothing when it cannot be read).
+        let dir_ignored = params.mark_ignored && self.is_ignored_dir(dir);
+        let kept = if params.mark_ignored && !dir_ignored {
+            kept_names(dir, params.scan)
+        } else {
+            None
+        };
+        let ignored = |name: &str| {
+            dir_ignored
+                || (params.mark_ignored
+                    && (name == ".git"
+                        || kept
+                            .as_ref()
+                            .is_some_and(|kept| !kept.contains(std::ffi::OsStr::new(name)))))
+        };
         let mut children: Vec<Child> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = match entry {
@@ -1178,12 +1251,14 @@ impl Tree {
                 _ => false,
             };
             let sort_key = name.to_lowercase();
+            let is_ignored = ignored(&name);
             children.push(Child {
                 path,
                 name,
                 sort_key,
                 is_dir,
                 is_empty: false,
+                is_ignored,
             });
         }
 
@@ -1558,6 +1633,8 @@ impl Tree {
                 sort_key: entry.name_lower.clone(),
                 is_dir: entry.is_dir,
                 is_empty: false,
+                // the filter's scan leaves out what the ignore files hide
+                is_ignored: false,
             });
         }
         // The root row exists even when nothing matched.
@@ -1674,6 +1751,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
             is_last: false,
             is_parent: true,
             is_empty: false,
+            is_ignored: false,
         });
     }
 
@@ -1686,6 +1764,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
         is_last: true,
         is_parent: false,
         is_empty: root_dir.children.is_empty(),
+        is_ignored: false,
     });
     if !root_dir.expanded {
         return visible;
@@ -1714,6 +1793,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
                         && dirs
                             .get(&child.path)
                             .map_or(child.is_empty, |d| d.children.is_empty()),
+                    is_ignored: child.is_ignored,
                 });
                 if child.is_dir {
                     if let Some(dir) = dirs.get(&child.path) {
@@ -1742,6 +1822,31 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
         }
     }
     visible
+}
+
+/// The names of the entries of `dir` that the ignore files selected in `scan` keep (dotfiles
+/// included), as the filter's scan reads them; `None` when the folder cannot be walked.
+fn kept_names(dir: &Path, scan: ScanOptions) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+    let mut walker = ignore::WalkBuilder::new(dir);
+    walker
+        .max_depth(Some(1))
+        .hidden(false)
+        .parents(scan.parents)
+        .ignore(scan.ignore)
+        .git_ignore(scan.git_ignore)
+        .git_global(scan.git_global)
+        .git_exclude(scan.git_exclude)
+        .follow_links(false)
+        .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
+        .add_custom_ignore_filename(".helix/ignore");
+    let mut kept = std::collections::HashSet::new();
+    for result in walker.build() {
+        let entry = result.ok()?;
+        if entry.depth() == 1 {
+            kept.insert(entry.file_name().to_os_string());
+        }
+    }
+    Some(kept)
 }
 
 /// Directories with more subdirectories than this don't flag the empty ones
@@ -2735,6 +2840,59 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "a");
         assert!(std::fs::symlink_metadata(dest.join("pipe")).is_err());
+    }
+
+    #[test]
+    fn entries_the_ignore_files_hide_are_flagged() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join(".ignore"), "target/\n*.log\n").unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/app"), "").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
+        std::fs::write(root.join("src/trace.log"), "").unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        std::fs::write(root.join("a.log"), "").unwrap();
+
+        let ignored = |tree: &Tree| -> Vec<(String, bool)> {
+            tree.visible()
+                .iter()
+                .skip(1)
+                .map(|e| (e.name.clone(), e.is_ignored))
+                .collect()
+        };
+        let p = TreeParams {
+            mark_ignored: true,
+            ..params(true, true)
+        };
+        let mut tree = Tree::new(root.clone(), p).unwrap();
+        tree.expand_at(&root.join("target"), p).unwrap();
+        tree.expand_at(&root.join("target/debug"), p).unwrap();
+        tree.expand_at(&root.join("src"), p).unwrap();
+        let got = ignored(&tree);
+        assert_eq!(
+            got,
+            vec![
+                (".git".into(), true),
+                ("src".into(), false),
+                ("main.rs".into(), false),
+                ("trace.log".into(), true),
+                ("target".into(), true),
+                // inside an ignored folder: ignored too
+                ("debug".into(), true),
+                ("app".into(), true),
+                (".ignore".into(), false),
+                ("a.log".into(), true),
+                ("a.txt".into(), false),
+            ],
+            "{got:?}"
+        );
+        // Not looked for: nothing flagged.
+        let off = params(true, true);
+        tree.refresh(off);
+        assert!(ignored(&tree).iter().all(|(_, flagged)| !flagged), "{:?}", ignored(&tree));
     }
 
     #[test]

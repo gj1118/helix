@@ -118,6 +118,9 @@
 "ui.explorer.tree" = "bg-4"
 "ui.explorer.tree.selected" = "gray-4"
 "ui.explorer.path" = { bg = "bg-2" }
+"ui.explorer.directory" = "string-regex"
+"ui.explorer.ignored" = "gray-1"
+"ui.explorer.unsaved" = "string-special"
 
 "ui.virtual" = "bg-4"
 "ui.virtual.ruler" = { bg = "bg-1" }
