@@ -1826,7 +1826,10 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
 
 /// The names of the entries of `dir` that the ignore files selected in `scan` keep (dotfiles
 /// included), as the filter's scan reads them; `None` when the folder cannot be walked.
-fn kept_names(dir: &Path, scan: ScanOptions) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+fn kept_names(
+    dir: &Path,
+    scan: ScanOptions,
+) -> Option<std::collections::HashSet<std::ffi::OsString>> {
     let mut walker = ignore::WalkBuilder::new(dir);
     walker
         .max_depth(Some(1))
@@ -2892,7 +2895,11 @@ mod tests {
         // Not looked for: nothing flagged.
         let off = params(true, true);
         tree.refresh(off);
-        assert!(ignored(&tree).iter().all(|(_, flagged)| !flagged), "{:?}", ignored(&tree));
+        assert!(
+            ignored(&tree).iter().all(|(_, flagged)| !flagged),
+            "{:?}",
+            ignored(&tree)
+        );
     }
 
     #[test]
