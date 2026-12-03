@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use helix_core::syntax;
 use helix_lsp::lsp;
-use helix_view::graphics::{Margin, Rect, Style};
+use helix_view::graphics::{Margin, Rect};
 use helix_view::input::Event;
 use tui::buffer::Buffer;
 use tui::widgets::{BorderType, Paragraph, Widget, Wrap};
@@ -79,15 +79,16 @@ impl Hover {
     }
 }
 
+// The popup has a border: one cell of padding at the sides, none above and below.
 const PADDING_HORIZONTAL: u16 = 2;
-const PADDING_TOP: u16 = 1;
-const PADDING_BOTTOM: u16 = 1;
+const PADDING_TOP: u16 = 0;
+const PADDING_BOTTOM: u16 = 0;
 const HEADER_HEIGHT: u16 = 1;
 const SEPARATOR_HEIGHT: u16 = 1;
 
 impl Component for Hover {
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let margin = Margin::all(1);
+        let margin = Margin::horizontal(1);
         let area = area.inner(margin);
 
         let (header, contents) = self.content_markdown();
@@ -100,8 +101,8 @@ impl Component for Hover {
             header.render(area.with_height(HEADER_HEIGHT), surface);
 
             // border
-            let sep_style = Style::default();
-            let borders = BorderType::line_symbols(BorderType::Plain);
+            let sep_style = crate::ui::border_style(&cx.editor.theme);
+            let borders = BorderType::line_symbols(crate::ui::separator_type(&cx.editor.config()));
             for x in area.left()..area.right() {
                 if let Some(cell) = surface.get_mut(x, area.top() + HEADER_HEIGHT) {
                     cell.set_symbol(borders.horizontal).set_style(sep_style);

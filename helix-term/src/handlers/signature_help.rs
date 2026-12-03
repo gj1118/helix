@@ -105,6 +105,10 @@ pub fn request_signature_help(
     cancel: TaskHandle,
 ) {
     let (view, doc) = current!(editor);
+    // a completion previewed: the cursor's position isn't in the servers' text
+    if doc.has_unsent_changes() {
+        return;
+    }
 
     // TODO merge multiple language server signature help into one instead of just taking the first language server that supports it
     let future = doc
@@ -272,7 +276,8 @@ pub fn show_signature_help(
     let mut popup = Popup::new(SignatureHelp::ID, contents)
         .position(old_popup.and_then(|p| p.get_position()))
         .position_bias(position_bias)
-        .ignore_escape_key(true);
+        .ignore_escape_key(true)
+        .panel_border(true);
 
     // Don't create a popup if it intersects the auto-complete menu.
     let size = compositor.size();

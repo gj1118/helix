@@ -314,6 +314,7 @@ pub enum LanguageServerFeature {
     Completion,
     CodeAction,
     DocumentLinks,
+    CodeLens,
     WorkspaceCommand,
     DocumentSymbols,
     WorkspaceSymbols,
@@ -324,6 +325,8 @@ pub enum LanguageServerFeature {
     InlayHints,
     DocumentColors,
     CallHierarchy,
+    InlineCompletion,
+    FoldingRanges,
 }
 
 impl Display for LanguageServerFeature {
@@ -342,6 +345,7 @@ impl Display for LanguageServerFeature {
             Completion => "completion",
             CodeAction => "code-action",
             DocumentLinks => "document-links",
+            CodeLens => "code-lens",
             WorkspaceCommand => "workspace-command",
             DocumentSymbols => "document-symbols",
             WorkspaceSymbols => "workspace-symbols",
@@ -351,6 +355,8 @@ impl Display for LanguageServerFeature {
             InlayHints => "inlay-hints",
             DocumentColors => "document-colors",
             CallHierarchy => "call-hierarchy",
+            InlineCompletion => "inline-completion",
+            FoldingRanges => "folding-ranges",
         };
         write!(f, "{feature}",)
     }
@@ -457,6 +463,19 @@ pub struct FormatterConfiguration {
     #[serde(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Seconds after which a formatter that has not finished is terminated
+    /// (the buffer is then saved without formatting). Defaults to 20.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+impl FormatterConfiguration {
+    pub const DEFAULT_TIMEOUT_SECS: u64 = 20;
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout.unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize)]

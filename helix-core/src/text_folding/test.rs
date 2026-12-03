@@ -1,4 +1,5 @@
 use crate::graphemes::next_grapheme_boundary;
+use crate::Rope;
 
 use super::*;
 
@@ -497,4 +498,110 @@ fn fold_container_update_by_transaction() {
 
         assert();
     }
+}
+
+/// A fold whose target ends on line 0 with text after it has no block lines: it is
+/// dropped instead of the block line computation underflowing.
+#[test]
+fn fold_ending_on_the_first_line_is_dropped() {
+    let rope = Rope::from("fn f() { a } // c\nfn g() {}\n");
+    let text = rope.slice(..);
+    let points = Fold::new_points(text, FoldObject::TextObject("function"), 0, &(7..=11));
+    let container = FoldContainer::from(text, vec![points]);
+    assert_eq!(container.len(), 0);
+}
+
+/// Joining the lines of a fold whose closing line has trailing text leaves a fold that
+/// ends on line 0: the edit drops it rather than panicking.
+#[test]
+fn joining_a_fold_onto_the_first_line_drops_it() {
+    let mut rope = Rope::from("fn f() {\n    a\n} // c\n");
+    let old = rope.clone();
+    let text = rope.slice(..);
+    let points = Fold::new_points(text, FoldObject::TextObject("function"), 0, &(7..=15));
+    let mut container = FoldContainer::from(text, vec![points]);
+    assert_eq!(container.len(), 1);
+
+    let transaction = crate::Transaction::change(
+        &rope,
+        [(8, 13, Some(" ".into())), (14, 15, Some(" ".into()))].into_iter(),
+    );
+    transaction.apply(&mut rope);
+    container.update_by_transaction(rope.slice(..), old.slice(..), &transaction);
+    assert_eq!(container.len(), 0);
+}
+
+/// Two folds that overlap without one containing the other cannot both stay: folding
+/// relies on folds nesting.
+#[test]
+fn partially_overlapping_folds_do_not_both_survive() {
+    let sample: String = (0..12).map(|i| format!("line{i}\n")).collect();
+    let rope = Rope::from(sample.as_str());
+    let text = rope.slice(..);
+    let line = |n: usize| text.line_to_char(n);
+
+    // lines 2..=5 under a header on line 1, and lines 5..=9 under a header on line 4
+    let first = Fold::new_points(
+        text,
+        FoldObject::TextObject("function"),
+        line(1),
+        &(line(2)..=line(5) + 4),
+    );
+    let mut container = FoldContainer::from(text, vec![first]);
+    let second = Fold::new_points(
+        text,
+        FoldObject::Selection,
+        line(4),
+        &(line(5)..=line(9) + 4),
+    );
+    container.add(text, vec![second]);
+
+    assert_eq!(container.len(), 1);
+}
+
+/// Adding a fold that is already present, or the same fold twice, keeps one copy
+/// instead of panicking on the duplicate while sorting.
+#[test]
+fn duplicate_folds_are_added_once() {
+    let mut container = FoldContainer::from(*TEXT_SAMPLE, fold_points());
+    let expected = container.clone();
+
+    container.add(*TEXT_SAMPLE, fold_points());
+    assert!(folds_eq(&container, &expected));
+
+    let mut doubled = fold_points();
+    doubled.extend(fold_points());
+    let container = FoldContainer::from(*TEXT_SAMPLE, doubled);
+    assert!(folds_eq(&container, &expected));
+}
+
+/// A fold of the last lines of a text without a final line ending ends at the end of the
+/// text: the chars, graphemes and lines after it are none, where reading on from one past
+/// the end was a panic (a word motion over the last fold of such a file).
+#[test]
+fn a_fold_to_the_end_of_a_text_without_a_final_line_ending_has_nothing_after_it() {
+    use ropex::RopeSliceFoldExt;
+
+    let rope = Rope::from("fn f() {\n    a\n    é");
+    let text = rope.slice(..);
+    let points = new_fold_points(text, "function", 0, 1..=2);
+    let container = FoldContainer::from(text, vec![points]);
+    assert_eq!(container.len(), 1);
+    let end = &container.end_points[0];
+    assert_eq!(end.char, text.len_chars(), "the end of the text");
+    assert_eq!(end.byte, text.len_bytes());
+
+    let annotations = FoldAnnotations::new(Some(&container));
+    let chars: String = text.folded_chars_at(&annotations, 0).collect();
+    assert_eq!(chars, "fn f() {\n");
+    let graphemes: Vec<String> = text
+        .folded_graphemes_at(&annotations, 0)
+        .map(|grapheme| grapheme.to_string())
+        .collect();
+    assert_eq!(graphemes.concat(), "fn f() {\n");
+    let lines: Vec<String> = text
+        .folded_lines_at(&annotations, 0)
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(lines, vec!["fn f() {\n".to_string()]);
 }

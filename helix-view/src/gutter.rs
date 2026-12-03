@@ -1,7 +1,8 @@
 use std::fmt::Write;
 
 use helix_core::syntax::config::LanguageServerFeature;
-use helix_core::text_folding::Fold;
+use helix_core::text_annotations::TextAnnotations;
+use helix_core::text_folding::{Fold, FoldAnnotations};
 
 use crate::{
     document::Mode,
@@ -36,6 +37,9 @@ impl GutterType {
             GutterType::Spacer => padding(editor, doc, view, theme, is_focused),
             GutterType::Diff => diff(editor, doc, view, theme, is_focused),
             GutterType::CodeActionHint => code_action_hint(editor, doc, view, theme, is_focused),
+            // blank: the diff view draws the connector over it
+            GutterType::DiffConnector => Box::new(|_, _, _, _| None),
+            GutterType::Folds => folds(editor, doc, view, theme, is_focused),
         }
     }
 
@@ -46,8 +50,135 @@ impl GutterType {
             GutterType::Spacer => 1,
             GutterType::Diff => 1,
             GutterType::CodeActionHint => 1,
+            GutterType::DiffConnector => doc.config.load().diff.connector_width as usize,
+            GutterType::Folds => 1,
         }
     }
+}
+
+/// The glyphs of the fold column: a closed fold, and a block that could be folded.
+pub const FOLD_CLOSED: &str = "▸";
+pub const FOLD_OPEN: &str = "▾";
+
+/// Lines looked at after a line to tell whether a block starts there.
+const FOLDABLE_LOOKAHEAD: usize = 200;
+
+/// The visible lines (0-based) the closed folds of `view` hang from: the line before the
+/// first one each hides.
+pub fn closed_fold_lines(doc: &Document, view: &View) -> Vec<usize> {
+    let Some(container) = doc.fold_container(view.id) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<usize> = container
+        .start_points()
+        .iter()
+        .filter(|start| start.is_superest())
+        .map(|start| start.fold(container).start.line.saturating_sub(1))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+/// Whether a block could be folded at `line`: the next line that is not blank is more
+/// indented (the blocks `z i` folds).
+pub fn starts_block(text: helix_core::RopeSlice, line: usize, tab_width: usize) -> bool {
+    let tab_width = tab_width.max(1);
+    // the indentation of a line, `None` for a blank one
+    let indent = |line: helix_core::RopeSlice| {
+        let mut width = 0;
+        for ch in line.chars() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += tab_width - width % tab_width,
+                '\n' | '\r' => return None,
+                _ => return Some(width),
+            }
+        }
+        None
+    };
+    if line >= text.len_lines() {
+        return false;
+    }
+    // one seek, then line after line
+    let mut lines = text.lines_at(line);
+    let Some(own) = lines.next().and_then(indent) else {
+        return false;
+    };
+    lines
+        .take(FOLDABLE_LOOKAHEAD)
+        .find_map(indent)
+        .is_some_and(|next| next > own)
+}
+
+/// The fold column: `▸` (`ui.gutter.fold`) on the line a closed fold hangs from, `▾`
+/// (`ui.gutter.foldable`) where a block could be folded.
+pub fn folds<'doc>(
+    _editor: &'doc Editor,
+    doc: &'doc Document,
+    view: &View,
+    theme: &Theme,
+    _is_focused: bool,
+) -> GutterFn<'doc> {
+    let text = doc.text().slice(..);
+    let tab_width = doc.tab_width();
+    let closed = closed_fold_lines(doc, view);
+    let closed_style = theme
+        .try_get("ui.gutter.fold")
+        .unwrap_or_else(|| theme.get("ui.linenr.selected"));
+    let open_style = theme
+        .try_get("ui.gutter.foldable")
+        .unwrap_or_else(|| theme.get("ui.linenr"));
+    Box::new(move |line, _selected, first_visual_line, out| {
+        if !first_visual_line {
+            return None;
+        }
+        if closed.binary_search(&line).is_ok() {
+            out.push_str(FOLD_CLOSED);
+            return Some(closed_style);
+        }
+        if starts_block(text, line, tab_width) {
+            out.push_str(FOLD_OPEN);
+            return Some(open_style);
+        }
+        None
+    })
+}
+
+/// A plugin's gutter column (`buffer:set_gutter`): the text of its cell on each line, on the
+/// first row of a wrapped line.
+pub fn plugin_gutter<'doc>(
+    gutter: &'doc crate::document::PluginGutter,
+    theme: &Theme,
+) -> GutterFn<'doc> {
+    let cells: Vec<(usize, &str, Style)> = gutter
+        .cells
+        .iter()
+        .map(|cell| {
+            let base = cell
+                .scope
+                .as_deref()
+                .map(|scope| theme.get(scope))
+                .unwrap_or_default();
+            (cell.line, cell.text.as_str(), base.patch(cell.style))
+        })
+        .collect();
+    let width = gutter.width;
+    Box::new(move |line, _selected, first_visual_line, out| {
+        if !first_visual_line {
+            return None;
+        }
+        let index = cells.partition_point(|(cell_line, ..)| *cell_line < line);
+        let (cell_line, text, style) = cells.get(index)?;
+        if *cell_line != line {
+            return None;
+        }
+        // padded to the width (the text fits in it)
+        let used = helix_core::unicode::width::UnicodeWidthStr::width(*text);
+        out.push_str(text);
+        out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
+        Some(*style)
+    })
 }
 
 pub fn diagnostic<'doc>(
@@ -61,6 +192,19 @@ pub fn diagnostic<'doc>(
     let info = theme.get("info");
     let hint = theme.get("hint");
     let diagnostics = &doc.diagnostics;
+    // Plugins' signs (sorted by line) show where there is no diagnostic.
+    let signs: Vec<(usize, &str, Style)> = doc
+        .plugin_signs
+        .iter()
+        .map(|sign| {
+            let base = sign
+                .scope
+                .as_deref()
+                .map(|scope| theme.get(scope))
+                .unwrap_or_default();
+            (sign.line, sign.text.as_str(), base.patch(sign.style))
+        })
+        .collect();
 
     Box::new(
         move |line: usize, _selected: bool, first_visual_line: bool, out: &mut String| {
@@ -79,19 +223,24 @@ pub fn diagnostic<'doc>(
                         })
                 });
 
-            diagnostics_on_line
-                .max_by_key(|d| d.severity)
-                .map(move |d| {
-                    let icons = ICONS.load();
-                    let (style, symbol) = match d.severity {
-                        Some(Severity::Error) => (error, icons.diagnostic().error()),
-                        Some(Severity::Warning) | None => (warning, icons.diagnostic().warning()),
-                        Some(Severity::Info) => (info, icons.diagnostic().info()),
-                        Some(Severity::Hint) => (hint, icons.diagnostic().hint()),
-                    };
-                    out.push_str(symbol);
-                    style
-                })
+            if let Some(d) = diagnostics_on_line.max_by_key(|d| d.severity) {
+                let icons = ICONS.load();
+                let (style, symbol) = match d.severity {
+                    Some(Severity::Error) => (error, icons.diagnostic().error()),
+                    Some(Severity::Warning) | None => (warning, icons.diagnostic().warning()),
+                    Some(Severity::Info) => (info, icons.diagnostic().info()),
+                    Some(Severity::Hint) => (hint, icons.diagnostic().hint()),
+                };
+                out.push_str(symbol);
+                return Some(style);
+            }
+            let &(sign_line, text, style) =
+                signs.get(signs.partition_point(|(l, _, _)| *l < line))?;
+            if sign_line != line {
+                return None;
+            }
+            out.push_str(text);
+            Some(style)
         },
     )
 }
@@ -159,7 +308,12 @@ pub fn line_numbers<'doc>(
 ) -> GutterFn<'doc> {
     let text = doc.text().slice(..);
     let width = line_numbers_width(view, doc);
-    let annotations = view.text_annotations(doc, None);
+    // Only the folds matter here: building all of the view's annotations (inlay hints,
+    // diagnostics, ...) once more per frame would be wasted.
+    let mut annotations = TextAnnotations::default();
+    if let Some(container) = doc.fold_container(view.id) {
+        annotations.add_folds(container);
+    }
 
     let last_line_in_view = view.estimate_last_doc_line(&annotations, doc);
 
@@ -209,52 +363,32 @@ pub fn line_numbers<'doc>(
 
     // folded lines between `line` and `current_line`
     let mut folded_lines = None;
-    let folded_lines_of = |fold: Fold| fold.end.line - fold.start.line + 1;
+
+    // the styles plugins give the numbers of some lines (`buffer:set_line_number_styles`)
+    let plugin_styles: Vec<(usize, usize, Style)> = doc
+        .plugin_line_numbers
+        .get(&view.id)
+        .into_iter()
+        .flatten()
+        .map(|style| {
+            let base = style
+                .scope
+                .as_deref()
+                .map(|scope| theme.get(scope))
+                .unwrap_or_default();
+            (style.first, style.last, base.patch(style.style))
+        })
+        .collect();
 
     Box::new(
         move |line: usize, selected: bool, first_visual_line: bool, out: &mut String| {
-            let fold_annotations = &annotations.folds;
-
             if line == last_line_in_view && !draw_last {
                 write!(out, "{:>1$}", '~', width).unwrap();
                 Some(linenr)
             } else {
                 use crate::{document::Mode, editor::LineNumber};
-                use std::cmp::Ordering::*;
-                use std::cmp::{max, min};
 
-                // calculate folded lines
-                match current_line.cmp(&line) {
-                    Greater if folded_lines.is_none() => {
-                        fold_annotations.reset_pos(line, |fold| fold.start.line);
-                        let line_range = min(current_line, line)..=max(current_line, line);
-                        folded_lines = Some(fold_annotations.folded_lines_between(&line_range));
-                    }
-                    Greater => match folded_lines {
-                        Some(n) if n > 0 => {
-                            if let Some(fold) =
-                                fold_annotations.consume_next(line, |fold| fold.end.line + 1)
-                            {
-                                folded_lines = Some(n - folded_lines_of(fold))
-                            }
-                        }
-                        _ => (),
-                    },
-                    Equal => {
-                        if folded_lines.is_none() {
-                            fold_annotations.reset_pos(line, |fold| fold.start.line);
-                        }
-                        fold_annotations.consume_next(line, |fold| fold.end.line + 1);
-                        folded_lines = Some(0);
-                    }
-                    Less => {
-                        if let Some(fold) =
-                            fold_annotations.consume_next(line, |fold| fold.end.line + 1)
-                        {
-                            folded_lines = Some(folded_lines.unwrap() + folded_lines_of(fold));
-                        }
-                    }
-                }
+                track_folded_lines(&annotations.folds, &mut folded_lines, current_line, line);
 
                 let relative = line_number == LineNumber::Relative
                     && mode != Mode::Insert
@@ -286,13 +420,18 @@ pub fn line_numbers<'doc>(
                     line + 1
                 };
 
-                let style = if same_color && selected && is_focused {
+                let mut style = if same_color && selected && is_focused {
                     linenr_style
                 } else if selected && is_focused {
                     linenr_select
                 } else {
                     linenr
                 };
+                for (first, last, plugin_style) in &plugin_styles {
+                    if (*first..=*last).contains(&line) {
+                        style = style.patch(*plugin_style);
+                    }
+                }
 
                 if first_visual_line {
                     write!(out, "{:>1$}", display_num, width).unwrap();
@@ -304,6 +443,50 @@ pub fn line_numbers<'doc>(
             }
         },
     )
+}
+
+/// Keeps `folded_lines` at the number of folded lines between `current_line` (the cursor's)
+/// and `line`, for the lines of a view passed in order (each possibly several times, once per
+/// visual line).
+fn track_folded_lines(
+    folds: &FoldAnnotations,
+    folded_lines: &mut Option<usize>,
+    current_line: usize,
+    line: usize,
+) {
+    use std::cmp::Ordering::*;
+    let folded_lines_of = |fold: Fold| fold.end.line - fold.start.line + 1;
+
+    match (current_line.cmp(&line), *folded_lines) {
+        // The first line shown, with the cursor below or above it (above when the view was
+        // scrolled away from its cursor, e.g. by edits in another view of the document): count
+        // the folds in between, then follow the folds from this line on.
+        (Greater | Less, None) => {
+            folds.reset_pos(line, |fold| fold.start.line);
+            let line_range = current_line.min(line)..=current_line.max(line);
+            *folded_lines = Some(folds.folded_lines_between(&line_range));
+        }
+        // Lines before the cursor: a fold left behind no longer lies in between.
+        (Greater, Some(n)) if n > 0 => {
+            if let Some(fold) = folds.consume_next(line, |fold| fold.end.line + 1) {
+                *folded_lines = Some(n.saturating_sub(folded_lines_of(fold)));
+            }
+        }
+        (Greater, Some(_)) => (),
+        (Equal, _) => {
+            if folded_lines.is_none() {
+                folds.reset_pos(line, |fold| fold.start.line);
+            }
+            folds.consume_next(line, |fold| fold.end.line + 1);
+            *folded_lines = Some(0);
+        }
+        // Lines after the cursor: a fold passed by now lies in between.
+        (Less, Some(n)) => {
+            if let Some(fold) = folds.consume_next(line, |fold| fold.end.line + 1) {
+                *folded_lines = Some(n + folded_lines_of(fold));
+            }
+        }
+    }
 }
 
 /// The width of a "line-numbers" gutter
@@ -344,8 +527,6 @@ pub fn breakpoints<'doc>(
 
     let breakpoints = doc.path().and_then(|path| editor.breakpoints.get(path));
 
-    let breadcrumbs_enabled = editor.config().breadcrumb.enable;
-
     let Some(breakpoints) = breakpoints else {
         return Box::new(move |_, _, _, _| None);
     };
@@ -355,9 +536,13 @@ pub fn breakpoints<'doc>(
             if !first_visual_line {
                 return None;
             }
+            // `line` is the 0-based document line, and `editor.breakpoints`
+            // stores 0-based lines too (converted to/from the DAP's 1-based
+            // lines in `breakpoints_changed`). The breadcrumb row only moves
+            // the view's inner area down; it doesn't shift line numbers.
             let breakpoint = breakpoints
                 .iter()
-                .find(|breakpoint| breakpoint.line == line + usize::from(breadcrumbs_enabled))?;
+                .find(|breakpoint| breakpoint.line == line)?;
 
             let style = if breakpoint.condition.is_some() && breakpoint.log_message.is_some() {
                 error.underline_style(UnderlineStyle::Line)
@@ -485,12 +670,38 @@ mod tests {
             Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
         );
 
-        assert_eq!(view.gutters.layout.len(), 5);
+        assert_eq!(view.gutters.layout.len(), 6);
         assert_eq!(view.gutters.layout[0].width(&view, &doc), 1);
         assert_eq!(view.gutters.layout[1].width(&view, &doc), 1);
         assert_eq!(view.gutters.layout[2].width(&view, &doc), 3);
         assert_eq!(view.gutters.layout[3].width(&view, &doc), 1);
         assert_eq!(view.gutters.layout[4].width(&view, &doc), 1);
+        // the fold column, next to the text
+        assert_eq!(view.gutters.layout[5], GutterType::Folds);
+        assert_eq!(view.gutters.layout[5].width(&view, &doc), 1);
+    }
+
+    #[test]
+    fn a_block_starts_where_the_next_line_is_more_indented() {
+        let text = Rope::from_str("fn a() {\n\n    one\n}\nlast\n\tx\n");
+        let text = text.slice(..);
+        let starts: Vec<bool> = (0..6).map(|line| starts_block(text, line, 4)).collect();
+        // a blank line in between does not end it; a blank line itself starts nothing
+        assert_eq!(starts, vec![true, false, false, false, true, false]);
+        // past the end: nothing (the last line is the empty one after the final newline)
+        assert!(!starts_block(text, 6, 4));
+        assert!(!starts_block(text, 100, 4));
+        // CRLF line endings, and a tab width of 0 taken as 1
+        let crlf = Rope::from_str("if x {\r\n\r\n\ty\r\n}\r\n");
+        let starts: Vec<bool> = (0..4)
+            .map(|line| starts_block(crlf.slice(..), line, 0))
+            .collect();
+        assert_eq!(starts, vec![true, false, false, false]);
+        // the next line that is not blank is looked for so far, and no further
+        let far = format!("a\n{}  b\n", "\n".repeat(FOLDABLE_LOOKAHEAD - 1));
+        let too_far = format!("a\n{}  b\n", "\n".repeat(FOLDABLE_LOOKAHEAD));
+        assert!(starts_block(Rope::from_str(&far).slice(..), 0, 4));
+        assert!(!starts_block(Rope::from_str(&too_far).slice(..), 0, 4));
     }
 
     #[test]
@@ -570,5 +781,63 @@ mod tests {
         assert_eq!(view.gutters.layout.len(), 2);
         assert_eq!(view.gutters.layout[1].width(&view, &doc_short), 1);
         assert_eq!(view.gutters.layout[1].width(&view, &doc_long), 2);
+    }
+
+    fn folded_lines_seen(
+        text: &str,
+        folds: &[(usize, usize)],
+        cursor: usize,
+        lines: &[usize],
+    ) -> Vec<usize> {
+        use helix_core::text_folding::{FoldContainer, FoldObject};
+        let rope = Rope::from_str(text);
+        let text = rope.slice(..);
+        let points = folds
+            .iter()
+            .map(|&(start, end)| {
+                Fold::new_points(
+                    text,
+                    FoldObject::Selection,
+                    text.line_to_char(start - 1),
+                    &(text.line_to_char(start)..=text.line_to_char(end + 1) - 2),
+                )
+            })
+            .collect();
+        let container = FoldContainer::from(text, points);
+        let annotations = FoldAnnotations::new(Some(&container));
+        let mut folded_lines = None;
+        lines
+            .iter()
+            .map(|&line| {
+                track_folded_lines(&annotations, &mut folded_lines, cursor, line);
+                folded_lines.unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folded_lines_with_the_cursor_above_the_view() {
+        let text = "line\n".repeat(30);
+        // lines 5..=9 and 20..=24 are folded; the view starts at line 12, below the cursor
+        let lines = [12, 13, 19, 25, 26];
+        assert_eq!(
+            folded_lines_seen(&text, &[(5, 9), (20, 24)], 2, &lines),
+            [5, 5, 5, 10, 10]
+        );
+        // a fold right above the first line shown
+        assert_eq!(
+            folded_lines_seen(&text, &[(5, 9), (20, 24)], 2, &[10, 11, 25]),
+            [5, 5, 10]
+        );
+    }
+
+    #[test]
+    fn folded_lines_with_the_cursor_in_and_below_the_view() {
+        let text = "line\n".repeat(30);
+        let lines = [0, 4, 10, 19, 25, 27, 28];
+        assert_eq!(
+            folded_lines_seen(&text, &[(5, 9), (20, 24)], 27, &lines),
+            [10, 10, 5, 5, 0, 0, 0]
+        );
     }
 }

@@ -257,11 +257,20 @@ pub enum ExpansionKind {
     ///
     /// For example `%reg{a}`.
     Register,
+    /// A positional argument of the custom command being run (zero-based).
+    ///
+    /// For example `%arg{0}`.
+    Arg,
 }
 
 impl ExpansionKind {
-    pub const VARIANTS: &'static [Self] =
-        &[Self::Variable, Self::Unicode, Self::Shell, Self::Register];
+    pub const VARIANTS: &'static [Self] = &[
+        Self::Variable,
+        Self::Unicode,
+        Self::Shell,
+        Self::Register,
+        Self::Arg,
+    ];
 
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -269,6 +278,7 @@ impl ExpansionKind {
             Self::Unicode => "u",
             Self::Shell => "sh",
             Self::Register => "reg",
+            Self::Arg => "arg",
         }
     }
 
@@ -278,6 +288,7 @@ impl ExpansionKind {
             "u" => Some(Self::Unicode),
             "sh" => Some(Self::Shell),
             "reg" => Some(Self::Register),
+            "arg" => Some(Self::Arg),
             _ => None,
         }
     }
@@ -380,6 +391,15 @@ impl<'a> Token<'a> {
             content_start: 0,
             content: content.into(),
             is_terminated: true,
+        }
+    }
+
+    pub fn into_owned(self) -> Token<'static> {
+        Token {
+            kind: self.kind,
+            content_start: self.content_start,
+            content: Cow::Owned(self.content.into_owned()),
+            is_terminated: self.is_terminated,
         }
     }
 }
@@ -1044,6 +1064,16 @@ mod test {
         let actual: Vec<_> = actual.iter().map(|c| c.as_ref()).collect();
 
         assert_eq!(actual.as_slice(), expected);
+    }
+
+    #[test]
+    fn token_into_owned() {
+        let mut tokenizer = Tokenizer::new("hello", true);
+        let token = tokenizer.next().unwrap().unwrap();
+        assert!(matches!(token.content, Cow::Borrowed(_)));
+        let owned = token.clone().into_owned();
+        assert!(matches!(owned.content, Cow::Owned(_)));
+        assert_eq!(owned, token);
     }
 
     #[test]

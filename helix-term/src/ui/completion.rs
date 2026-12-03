@@ -1,10 +1,9 @@
+pub use crate::handlers::completion::CompletionItem;
 use crate::handlers::completion::LspCompletionItem;
-use crate::ui::{menu, Markdown, Menu, Popup, PromptEvent};
+use crate::ui::{menu, popup, Markdown, Menu, Popup, PromptEvent};
 use crate::{
     compositor::{Component, Context, Event, EventResult},
-    handlers::completion::{
-        trigger_auto_completion, CompletionItem, CompletionResponse, ResolveHandler,
-    },
+    handlers::completion::{trigger_auto_completion, CompletionResponse, ResolveHandler},
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
 use helix_core::{self as core, chars, fuzzy::MATCHER, Change, Transaction};
@@ -13,12 +12,16 @@ use helix_view::editor::CompletionHighlightType;
 use helix_view::icons::ICONS;
 use helix_view::Theme;
 use helix_view::{
+    document::Mode,
     editor::CompleteAction,
     handlers::lsp::SignatureHelpInvoked,
     theme::{Color, Modifier, Style},
     ViewId,
 };
-use helix_view::{graphics::Rect, Document, Editor};
+use helix_view::{
+    graphics::{Margin, Rect},
+    Document, Editor,
+};
 use nucleo::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
     Config, Utf32Str,
@@ -26,10 +29,14 @@ use nucleo::{
 use tui::{
     buffer::Buffer as Surface,
     text::{Span, Spans},
-    widgets::BorderType,
 };
 
+use crate::ui::gradient_border::PanelBorder;
+
 use std::cmp::Reverse;
+
+/// Cells a one-cell border takes from a panel's width and height.
+const BORDER_INSET: u16 = 2;
 
 #[derive(Clone, Debug)]
 pub struct FormatCompletionData {
@@ -123,7 +130,8 @@ impl menu::Item for CompletionItem {
         let is_folder = kind.0[0].content == "folder";
 
         let highlight_type = format_completion_data.completion_highlight_type;
-        let theme = format_completion_data.theme.clone();
+        // Borrowed: rows are formatted for every option whenever the menu is sized.
+        let theme = &format_completion_data.theme;
         let style = theme
             .try_get(&format!("completion.{}", name))
             .or_else(|| theme.try_get(name))
@@ -150,11 +158,11 @@ impl menu::Item for CompletionItem {
             kind.0[0].style = theme.get("ui.text.directory");
         }
 
-        if let Some(icon) = icons.kind().get(name) {
-            kind.0[0].content = format!("{}  {name}", icon.glyph()).into();
-        } else {
-            kind.0[0].content = format!("{name}").into();
-        }
+        // The icon leads the label (icon, label, kind), tinted like the kind.
+        let icon_span = icons
+            .kind()
+            .get(name)
+            .map(|icon| Span::styled(format!("{} ", icon.glyph()), kind.0[0].style));
 
         let label_style = if deprecated {
             Style::default().add_modifier(Modifier::CROSSED_OUT)
@@ -163,9 +171,14 @@ impl menu::Item for CompletionItem {
         } else {
             Style::default()
         };
-        let label = Span::styled(label, label_style);
+        let mut label_spans = Vec::with_capacity(2);
+        label_spans.extend(icon_span);
+        label_spans.push(Span::styled(label, label_style));
 
-        menu::Row::new([menu::Cell::from(label), menu::Cell::from(kind)])
+        menu::Row::new([
+            menu::Cell::from(Spans::from(label_spans)),
+            menu::Cell::from(kind),
+        ])
     }
 }
 
@@ -177,6 +190,11 @@ pub struct Completion {
     filter: String,
     // TODO: move to helix-view/central handler struct in the future
     resolve_handler: ResolveHandler,
+    /// Border of the documentation panel beside the menu.
+    doc_border: PanelBorder,
+    /// The documentation of the selected item, kept while it is selected so that it is
+    /// not parsed (and highlighted) again for every frame.
+    doc: Option<Markdown>,
 }
 
 impl Completion {
@@ -276,7 +294,7 @@ impl Completion {
                         doc.append_changes_to_history(view);
 
                         // item always present here
-                        let (transaction, additional_edits, snippet) = match item.clone() {
+                        let (transaction, additional_edits, snippet, command) = match item.clone() {
                             CompletionItem::Lsp(mut item) => {
                                 let language_server = language_server!(item);
 
@@ -300,16 +318,21 @@ impl Completion {
                                     replace_mode,
                                 );
                                 let add_edits = item.item.additional_text_edits;
+                                let command =
+                                    item.item.command.map(|command| (command, item.provider));
 
                                 (
                                     transaction,
                                     add_edits.map(|edits| (edits, encoding)),
                                     snippet,
+                                    command,
                                 )
                             }
-                            CompletionItem::Other(core::CompletionItem { transaction, .. }) => {
-                                (transaction, None, None)
-                            }
+                            CompletionItem::Other(core::CompletionItem {
+                                transaction,
+                                snippet,
+                                ..
+                            }) => (transaction, None, snippet, None),
                         };
 
                         doc.apply(&transaction, view.id);
@@ -338,6 +361,9 @@ impl Completion {
                                 doc.apply(&transaction, view.id);
                             }
                         }
+                        if let Some((command, server_id)) = command {
+                            editor.execute_lsp_command(command, server_id);
+                        }
                         // we could have just inserted a trigger char (like a `crate::` completion for rust
                         // so we want to retrigger immediately when accepting a completion.
                         trigger_auto_completion(editor, true);
@@ -353,7 +379,10 @@ impl Completion {
             },
         );
 
-        let popup = Popup::new(Self::ID, menu)
+        // The menu is always boxed (a gradient when `gradient-borders` is on),
+        // independent of `popup-border`.
+        let popup = Popup::new(Self::ID, menu.panel_border(true))
+            .panel_border(true)
             .with_scrollbar(false)
             .ignore_escape_key(true);
 
@@ -375,6 +404,8 @@ impl Completion {
             // and avoid allocation during matching
             filter: String::from(fragment),
             resolve_handler: ResolveHandler::new(),
+            doc_border: PanelBorder::default(),
+            doc: None,
         };
 
         // need to recompute immediately in case start_offset != trigger_offset
@@ -444,10 +475,20 @@ impl Completion {
 
     /// Synchronously resolve the given completion item. This is used when
     /// accepting a completion.
+    ///
+    /// It has to be synchronous: the resolved item can bring the edits applied with the
+    /// completion (`additionalTextEdits`, e.g. an import), which belong to the same change.
+    /// The selected item is normally resolved in the background already (see
+    /// `ResolveHandler`), so this only waits when a completion is accepted right after
+    /// being selected, and then at most `RESOLVE_TIMEOUT` instead of the server's request
+    /// timeout (20s by default), during which the editor would be frozen. Without an answer
+    /// in time, the completion is applied as it is.
     fn resolve_completion_item(
         language_server: &helix_lsp::Client,
         completion_item: lsp::CompletionItem,
     ) -> Option<lsp::CompletionItem> {
+        const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
         if !matches!(
             language_server.capabilities().completion_provider,
             Some(lsp::CompletionOptions {
@@ -458,11 +499,17 @@ impl Completion {
             return None;
         }
         let future = language_server.resolve_completion_item(&completion_item);
-        let response = helix_lsp::block_on(future);
+        let response = helix_lsp::block_on(tokio::time::timeout(RESOLVE_TIMEOUT, future));
         match response {
-            Ok(item) => Some(item),
-            Err(err) => {
+            Ok(Ok(item)) => Some(item),
+            Ok(Err(err)) => {
                 log::error!("Failed to resolve completion item: {}", err);
+                None
+            }
+            Err(_) => {
+                log::warn!(
+                    "Completion item not resolved within {RESOLVE_TIMEOUT:?}, applying it as is"
+                );
                 None
             }
         }
@@ -552,17 +599,14 @@ impl Component for Completion {
         let doc = doc!(cx.editor);
         let language = doc.language_name().unwrap_or("");
 
-        let markdowned = |lang: &str, detail: Option<&str>, doc: Option<&str>| {
-            let md = match (detail, doc) {
-                (Some(detail), Some(doc)) => format!("```{lang}\n{detail}\n```\n{doc}"),
-                (Some(detail), None) => format!("```{lang}\n{detail}\n```"),
-                (None, Some(doc)) => doc.to_string(),
-                (None, None) => String::new(),
-            };
-            Markdown::new(md, cx.editor.syn_loader.clone())
+        let markdowned = |lang: &str, detail: Option<&str>, doc: Option<&str>| match (detail, doc) {
+            (Some(detail), Some(doc)) => format!("```{lang}\n{detail}\n```\n{doc}"),
+            (Some(detail), None) => format!("```{lang}\n{detail}\n```"),
+            (None, Some(doc)) => doc.to_string(),
+            (None, None) => String::new(),
         };
 
-        let mut markdown_doc = match option {
+        let md = match option {
             CompletionItem::Lsp(option) => match &option.item.documentation {
                 Some(lsp::Documentation::String(contents))
                 | Some(lsp::Documentation::MarkupContent(lsp::MarkupContent {
@@ -592,59 +636,88 @@ impl Component for Completion {
                 markdowned(language, None, Some(doc))
             }
         };
+        let markdown_doc = match &mut self.doc {
+            Some(doc) if doc.contents == md => doc,
+            doc => doc.insert(Markdown::new(md, cx.editor.syn_loader.clone())),
+        };
 
+        // Beside the menu, else right above or below the line of the cursor and the menu: within
+        // the columns of the cursor's view, like hover and signature help (not across the
+        // screen, over the views beside it, in a split).
         let popup_area = self.popup.area(area, cx.editor);
-        let doc_width_available = area.width.saturating_sub(popup_area.right());
-        let doc_area = if doc_width_available > 30 {
-            let mut doc_width = doc_width_available;
+        let (left, right) = popup::view_columns(cx.editor, coords.col as u16, area.width);
+        let room_right = right.saturating_sub(popup_area.right());
+        let room_left = popup_area.left().saturating_sub(left);
+        let doc_area = if room_right > 30 || room_left > 30 {
+            let on_right = room_right > 30;
+            let mut doc_width = if on_right { room_right } else { room_left };
             let mut doc_height = area.height.saturating_sub(popup_area.top());
-            let x = popup_area.right();
-            let y = popup_area.top();
 
-            if let Some((rel_width, rel_height)) =
-                markdown_doc.required_size((doc_width, doc_height))
-            {
-                doc_width = rel_width.min(doc_width);
-                doc_height = rel_height.min(doc_height);
+            // The markdown reports its own padding; the border adds a cell
+            // on every side on top of that.
+            if let Some((rel_width, rel_height)) = markdown_doc.required_size((
+                doc_width.saturating_sub(BORDER_INSET),
+                doc_height.saturating_sub(BORDER_INSET),
+            )) {
+                doc_width = rel_width.saturating_add(BORDER_INSET).min(doc_width);
+                doc_height = rel_height.saturating_add(BORDER_INSET).min(doc_height);
             }
-            Rect::new(x, y, doc_width, doc_height)
+            let x = if on_right {
+                popup_area.right()
+            } else {
+                popup_area.left() - doc_width
+            };
+            Rect::new(x, popup_area.top(), doc_width, doc_height)
         } else {
             // Documentation should not cover the cursor or the completion popup
             // Completion popup could be above or below the current line
-            let avail_height_above = cursor_pos.min(popup_area.top()).saturating_sub(1);
-            let avail_height_below = area
+            let room_above = cursor_pos.min(popup_area.top()).saturating_sub(1);
+            let room_below = area
                 .height
                 .saturating_sub(cursor_pos.max(popup_area.bottom()) + 1 /* padding */);
-            let (y, avail_height) = if avail_height_below >= avail_height_above {
-                (
-                    area.height.saturating_sub(avail_height_below),
-                    avail_height_below,
-                )
-            } else {
-                (0, avail_height_above)
-            };
-            if avail_height <= 1 {
+            let above = room_above > room_below;
+            let room = if above { room_above } else { room_below }.min(15);
+            if room <= 1 {
                 return;
             }
-
-            Rect::new(0, y, area.width, avail_height.min(15))
+            let columns = right.saturating_sub(left);
+            let mut doc_width = popup::text_width(cx.editor, columns).min(columns);
+            let mut doc_height = room;
+            if let Some((rel_width, rel_height)) = markdown_doc.required_size((
+                doc_width.saturating_sub(BORDER_INSET),
+                doc_height.saturating_sub(BORDER_INSET),
+            )) {
+                doc_width = rel_width.saturating_add(BORDER_INSET).min(doc_width);
+                doc_height = rel_height.saturating_add(BORDER_INSET).min(doc_height);
+            }
+            // Lined up with the menu, kept in the columns.
+            let x = popup_area
+                .left()
+                .min(right.saturating_sub(doc_width))
+                .max(left);
+            let y = if above {
+                room_above - doc_height
+            } else {
+                cursor_pos.max(popup_area.bottom()) + 1
+            };
+            Rect::new(x, y, doc_width, doc_height)
         };
 
         // clear area
         let background = cx.editor.theme.get("ui.popup");
-        surface.clear_with(doc_area, background);
+        // Only inside the border (see `clear_bordered`).
+        crate::ui::clear_bordered(
+            surface,
+            doc_area,
+            background,
+            !crate::ui::border_cells_take_background(&cx.editor.config()),
+        );
 
-        if cx.editor.popup_border() {
-            use tui::widgets::{Block, Widget};
-            let border_type = BorderType::new(cx.editor.config().rounded_corners);
-            Widget::render(
-                Block::bordered().border_type(border_type),
-                doc_area,
-                surface,
-            );
-        }
+        // Always boxed like the menu; a gradient when `gradient-borders` is on.
+        self.doc_border.render(doc_area, surface, cx.editor);
 
-        markdown_doc.render(doc_area, surface, cx);
+        // Inset by the border; the markdown then adds its own padding cell.
+        markdown_doc.render(doc_area.inner(Margin::all(1)), surface, cx);
     }
 }
 fn lsp_item_to_transaction(
@@ -709,7 +782,7 @@ fn lsp_item_to_transaction(
             edit_offset,
             replace_mode,
             snippet,
-            &mut doc.snippet_ctx(),
+            &mut doc.snippet_ctx(view_id, Mode::Insert, None),
         );
         (transaction, Some(snippet))
     } else {

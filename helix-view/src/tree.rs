@@ -5,9 +5,15 @@ use slotmap::SlotMap;
 //
 #[derive(Debug)]
 pub struct Tree {
+    /// The root container of the tab shown.
     root: ViewId,
     // (container, index inside the container)
     pub focus: ViewId,
+    /// The tab pages: each a root container (its own split layout) and the view focused in
+    /// it. The entry of the tab shown is out of date: `root` and `focus` are its own.
+    tabs: Vec<(ViewId, ViewId)>,
+    /// The index of the tab shown in `tabs`.
+    active: usize,
     // fullscreen: bool,
     area: Rect,
 
@@ -69,6 +75,15 @@ const MIN_SPLIT_HEIGHT: u16 = 3;
 
 /// The boundary between two neighbouring splits, as grabbed with the mouse.
 /// Obtained from [`Tree::divider_at`] and moved with [`Tree::drag_divider`].
+/// The edge of the screen a docked window is put on ([`Tree::dock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitDivider {
     container: ViewId,
@@ -79,7 +94,7 @@ pub struct SplitDivider {
     pub vertical: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Up,
     Down,
@@ -95,11 +110,31 @@ pub struct Container {
     node_bounds: Vec<ContainerBounds>,
 }
 
+/// Relative size of a split within its container.
+///
+/// All weights share one unit: a freshly created split weighs
+/// [`DEFAULT_WEIGHT`], a split in focus mode [`EXPANDED_WEIGHT`], and `Alt-w`
+/// resizing adds or removes one unit at a time (bounded by the
+/// `max-panel-*` settings). Dragging a divider rewrites the weights in the
+/// same unit (keeping their average at [`DEFAULT_WEIGHT`]) rather than in
+/// cells, so focus mode and keyboard resizing behave the same afterwards.
+type Weight = f64;
+const DEFAULT_WEIGHT: Weight = 10.0;
+const EXPANDED_WEIGHT: Weight = 40.0;
+/// Smallest weight keyboard resizing shrinks a split to.
+const MIN_WEIGHT: Weight = 1.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ContainerBounds {
-    width: usize,
-    height: usize,
+    width: Weight,
+    height: Weight,
     expand: bool,
+}
+
+/// Cells for a child of `weight` when each weight unit is `slot` cells wide.
+/// The small bias absorbs float error so exact sizes don't floor one short.
+fn weighted_cells(slot: f64, weight: Weight) -> u16 {
+    (slot * weight + 1e-6).floor() as u16
 }
 
 impl Container {
@@ -133,8 +168,8 @@ impl Container {
 
     fn add_child_bounds(&mut self) -> &mut Self {
         self.node_bounds.push(ContainerBounds {
-            width: 10,
-            height: 10,
+            width: DEFAULT_WEIGHT,
+            height: DEFAULT_WEIGHT,
             expand: false,
         });
         self
@@ -144,8 +179,8 @@ impl Container {
         self.node_bounds.insert(
             index,
             ContainerBounds {
-                width: 10,
-                height: 10,
+                width: DEFAULT_WEIGHT,
+                height: DEFAULT_WEIGHT,
                 expand: false,
             },
         );
@@ -160,21 +195,21 @@ impl Container {
         self.children.len()
     }
 
-    fn calculate_slots_width(&self) -> usize {
+    fn calculate_slots_width(&self) -> Weight {
         self.node_bounds
             .iter()
             .map(|bounds| match bounds.expand {
-                true => 40,
+                true => EXPANDED_WEIGHT,
                 false => bounds.width,
             })
             .sum()
     }
 
-    fn calculate_slots_height(&self) -> usize {
+    fn calculate_slots_height(&self) -> Weight {
         self.node_bounds
             .iter()
             .map(|bounds| match bounds.expand {
-                true => 40,
+                true => EXPANDED_WEIGHT,
                 false => bounds.height,
             })
             .sum()
@@ -200,6 +235,8 @@ impl Tree {
         Self {
             root,
             focus: root,
+            tabs: vec![(root, root)],
+            active: 0,
             // fullscreen: false,
             area,
             nodes,
@@ -431,7 +468,337 @@ impl Tree {
         }
     }
 
+    /// The root container of the tab `id` is in.
+    fn root_of(&self, mut id: ViewId) -> ViewId {
+        loop {
+            let parent = self.nodes[id].parent;
+            if parent == id {
+                return id;
+            }
+            id = parent;
+        }
+    }
+
+    /// How many tab pages there are (at least one).
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// The index of the tab shown.
+    pub fn active_tab(&self) -> usize {
+        self.active
+    }
+
+    /// The index of the tab `id` (a view of any tab) is in.
+    pub fn tab_of(&self, id: ViewId) -> Option<usize> {
+        if !self.nodes.contains_key(id) {
+            return None;
+        }
+        let root = self.root_of(id);
+        if root == self.root {
+            return Some(self.active);
+        }
+        self.tabs.iter().position(|(tab_root, _)| *tab_root == root)
+    }
+
+    /// The root container of tab `index`: it identifies the tab while tabs are opened,
+    /// closed and moved around it.
+    pub fn tab_root(&self, index: usize) -> Option<ViewId> {
+        if index == self.active {
+            return Some(self.root);
+        }
+        self.tabs.get(index).map(|(root, _)| *root)
+    }
+
+    /// The view focused in tab `index` (the root container when the tab has none).
+    pub fn tab_focus(&self, index: usize) -> Option<ViewId> {
+        if index == self.active {
+            return Some(self.focus);
+        }
+        self.tabs.get(index).map(|(_, focus)| *focus)
+    }
+
+    /// Opens a new, empty tab page after the one shown, and shows it: insert a view next.
+    /// Puts `view` along an edge of the tab shown, `size` cells wide (left, right) or high
+    /// (top, bottom), at most half the tab's width (height): the whole height (or width) of the
+    /// screen, beside all the other windows. The focus does not move (but to the first window
+    /// of an empty tab). The size is kept in proportion when the screen is resized, like
+    /// the other splits'.
+    pub fn dock(&mut self, view: View, side: DockSide, size: u16) -> ViewId {
+        let layout = match side {
+            DockSide::Left | DockSide::Right => Layout::Vertical,
+            DockSide::Top | DockSide::Bottom => Layout::Horizontal,
+        };
+        let root = self.root;
+        let node = self.nodes.insert(Node::view(view));
+        self.get_mut(node).id = node;
+
+        let Content::Container(container) = &mut self.nodes[root].content else {
+            unreachable!("a root is a container")
+        };
+        if container.layout != layout {
+            if container.children.is_empty() {
+                container.layout = layout;
+            } else {
+                // The windows there go into a container of their own, beside the new one.
+                let children = std::mem::take(&mut container.children);
+                let bounds = std::mem::take(&mut container.node_bounds);
+                let old_layout = container.layout;
+                container.layout = layout;
+                let mut inner = Node::container(old_layout);
+                inner.parent = root;
+                let inner = self.nodes.insert(inner);
+                for &child in &children {
+                    self.nodes[child].parent = inner;
+                }
+                if let Content::Container(inner_container) = &mut self.nodes[inner].content {
+                    inner_container.children = children;
+                    inner_container.node_bounds = bounds;
+                }
+                if let Content::Container(container) = &mut self.nodes[root].content {
+                    container.push_child(inner);
+                }
+            }
+        }
+        let Content::Container(container) = &mut self.nodes[root].content else {
+            unreachable!("a root is a container")
+        };
+        let index = match side {
+            DockSide::Left | DockSide::Top => 0,
+            DockSide::Right | DockSide::Bottom => container.children.len(),
+        };
+        container.insert_child(index, node);
+        self.nodes[node].parent = root;
+        if self.focus == root {
+            self.focus = node;
+        }
+        self.recalculate();
+        self.set_child_size(root, index, size);
+        node
+    }
+
+    /// Makes child `index` of `container` `size` cells along its layout (clamped so the others
+    /// keep their least size), the others sharing what is left in proportion to their sizes.
+    fn set_child_size(&mut self, container: ViewId, index: usize, size: u16) {
+        let Content::Container(node) = &self.nodes[container].content else {
+            return;
+        };
+        let layout = node.layout;
+        let sizes: Vec<u16> = node
+            .children
+            .iter()
+            .map(|&child| {
+                let area = self.node_area(child);
+                match layout {
+                    Layout::Vertical => area.width,
+                    Layout::Horizontal => area.height,
+                }
+            })
+            .collect();
+        if sizes.len() < 2 || index >= sizes.len() {
+            return;
+        }
+        let min = match layout {
+            Layout::Vertical => MIN_SPLIT_WIDTH,
+            Layout::Horizontal => MIN_SPLIT_HEIGHT,
+        };
+        let total: u32 = sizes.iter().map(|&s| s.max(1) as u32).sum();
+        // the least the others take: each window in them keeps its least size
+        let reserved: u32 = node
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, &child)| {
+                let leaves = self.leaves_along(child, layout);
+                // (and the gap column between side by side windows)
+                let gaps = if layout == Layout::Vertical {
+                    leaves - 1
+                } else {
+                    0
+                };
+                leaves * min as u32 + gaps
+            })
+            .sum();
+        // at most half: the windows beside it keep their proportions among themselves
+        let most = total.saturating_sub(reserved).min(total / 2);
+        let size = (size as u32).clamp(min as u32, most.max(min as u32));
+        let rest_before: u32 = sizes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, &s)| s.max(1) as u32)
+            .sum();
+        let rest = total.saturating_sub(size);
+        let unit = sizes.len() as f64 * DEFAULT_WEIGHT / total.max(1) as f64;
+        // whole cells (what rounding leaves goes to the last of the others): a fraction
+        // would be rounded into the first window's size
+        let mut cells: Vec<u32> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                if i == index {
+                    size
+                } else {
+                    s.max(1) as u32 * rest / rest_before.max(1)
+                }
+            })
+            .collect();
+        let given: u32 = cells.iter().sum();
+        if let Some(last) = (0..cells.len()).rev().find(|&i| i != index) {
+            cells[last] += total.saturating_sub(given);
+        }
+        let Content::Container(node) = &mut self.nodes[container].content else {
+            return;
+        };
+        for (i, bounds) in node.node_bounds.iter_mut().enumerate() {
+            let weight = (cells[i].max(1) as f64) * unit;
+            match layout {
+                Layout::Vertical => bounds.width = weight,
+                Layout::Horizontal => bounds.height = weight,
+            }
+            bounds.expand = false;
+        }
+        self.recalculate();
+    }
+
+    /// How many windows of `node` sit side by side along `layout` at most.
+    fn leaves_along(&self, node: ViewId, layout: Layout) -> u32 {
+        match &self.nodes[node].content {
+            Content::View(_) => 1,
+            Content::Container(container) => {
+                let counts = container
+                    .children
+                    .iter()
+                    .map(|&child| self.leaves_along(child, layout));
+                if container.layout == layout {
+                    counts.sum()
+                } else {
+                    counts.max().unwrap_or(1)
+                }
+            }
+        }
+    }
+
+    pub fn new_tab(&mut self) {
+        let mut root = Node::container(Layout::Vertical);
+        root.parent = ViewId::default();
+        let root = self.nodes.insert(root);
+        // a root is its own parent
+        self.nodes[root].parent = root;
+        self.tabs[self.active] = (self.root, self.focus);
+        self.active += 1;
+        self.tabs.insert(self.active, (root, root));
+        self.root = root;
+        self.focus = root;
+        self.recalculate();
+    }
+
+    /// Shows tab `index`. Nothing for the tab shown or one that doesn't exist.
+    pub fn switch_tab(&mut self, index: usize) {
+        if index == self.active || index >= self.tabs.len() {
+            return;
+        }
+        self.tabs[self.active] = (self.root, self.focus);
+        self.active = index;
+        (self.root, self.focus) = self.tabs[index];
+        self.recalculate();
+    }
+
+    /// Moves the tab shown to `index` among the tabs (clamped).
+    pub fn move_tab(&mut self, index: usize) {
+        let index = index.min(self.tabs.len() - 1);
+        let tab = self.tabs.remove(self.active);
+        self.tabs.insert(index, tab);
+        self.active = index;
+    }
+
+    /// The views of every tab, the ones shown or not.
+    pub fn all_views(&self) -> impl Iterator<Item = (&View, bool)> {
+        let focus = self.focus;
+        self.nodes.iter().filter_map(move |(key, node)| match node {
+            Node {
+                content: Content::View(view),
+                ..
+            } => Some((view.as_ref(), focus == key)),
+            _ => None,
+        })
+    }
+
+    /// The views of every tab, the ones shown or not.
+    pub fn all_views_mut(&mut self) -> impl Iterator<Item = (&mut View, bool)> {
+        let focus = self.focus;
+        self.nodes
+            .iter_mut()
+            .filter_map(move |(key, node)| match node {
+                Node {
+                    content: Content::View(view),
+                    ..
+                } => Some((view.as_mut(), focus == key)),
+                _ => None,
+            })
+    }
+
+    /// The views of tab `index`, in order.
+    pub fn tab_views(&self, index: usize) -> Vec<ViewId> {
+        let Some(root) = (if index == self.active {
+            Some(self.root)
+        } else {
+            self.tabs.get(index).map(|(root, _)| *root)
+        }) else {
+            return Vec::new();
+        };
+        let mut views = Vec::new();
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            match &self.nodes[key].content {
+                Content::View(_) => views.push(key),
+                Content::Container(container) => stack.extend(container.children.iter().rev()),
+            }
+        }
+        views
+    }
+
+    /// Removes view `index`, of any tab. A tab whose last view goes is closed (unless it is
+    /// the only one): the tab after it is shown in its place (the one before, for the last).
     pub fn remove(&mut self, index: ViewId) {
+        if !self.nodes.contains_key(index) {
+            return;
+        }
+        let root = self.root_of(index);
+        if root == self.root {
+            self.remove_in_active(index);
+            return;
+        }
+        // A view of a tab not shown: removed in it, then back to the tab shown.
+        let shown = self.root;
+        let Some(tab) = self.tabs.iter().position(|(tab_root, _)| *tab_root == root) else {
+            return;
+        };
+        self.switch_tab(tab);
+        self.remove_in_active(index);
+        if let Some(back) = self
+            .tabs
+            .iter()
+            .position(|(tab_root, _)| *tab_root == shown)
+        {
+            self.switch_tab(back);
+        }
+    }
+
+    fn remove_in_active(&mut self, index: ViewId) {
+        self.remove_view(index);
+        if self.is_empty() && self.tabs.len() > 1 {
+            // the tab's last view went: the tab goes
+            self.nodes.remove(self.root);
+            self.tabs.remove(self.active);
+            self.active = self.active.min(self.tabs.len() - 1);
+            (self.root, self.focus) = self.tabs[self.active];
+            self.recalculate();
+        }
+    }
+
+    fn remove_view(&mut self, index: ViewId) {
         if self.focus == index {
             // focus on something else
             self.focus = self.prev();
@@ -468,21 +835,30 @@ impl Tree {
         self.recalculate()
     }
 
+    /// The views of the tab shown (see [`Self::all_views`] for every tab's).
     pub fn views(&self) -> impl Iterator<Item = (&View, bool)> {
         let focus = self.focus;
-        self.nodes.iter().filter_map(move |(key, node)| match node {
-            Node {
-                content: Content::View(view),
-                ..
-            } => Some((view.as_ref(), focus == key)),
-            _ => None,
-        })
+        let single_tab = self.tabs.len() == 1;
+        self.nodes
+            .iter()
+            .filter(move |(key, _)| single_tab || self.root_of(*key) == self.root)
+            .filter_map(move |(key, node)| match node {
+                Node {
+                    content: Content::View(view),
+                    ..
+                } => Some((view.as_ref(), focus == key)),
+                _ => None,
+            })
     }
 
+    /// The views of the tab shown (see [`Self::all_views_mut`] for every tab's).
     pub fn views_mut(&mut self) -> impl Iterator<Item = (&mut View, bool)> {
         let focus = self.focus;
+        let shown: Option<std::collections::HashSet<ViewId>> =
+            (self.tabs.len() > 1).then(|| self.tab_views(self.active).into_iter().collect());
         self.nodes
             .iter_mut()
+            .filter(move |(key, _)| shown.as_ref().is_none_or(|shown| shown.contains(key)))
             .filter_map(move |(key, node)| match node {
                 Node {
                     content: Content::View(view),
@@ -582,14 +958,14 @@ impl Tree {
                         Layout::Horizontal => {
                             let len = container.children.len();
                             let slots = container.calculate_slots_height();
-                            let slot_height = area.height as f32 / slots as f32;
+                            let slot_height = area.height as f64 / slots;
                             let mut child_y = area.y;
 
                             for (i, child) in container.children.iter().enumerate() {
                                 let bounds = container.node_bounds[i];
                                 let height = match bounds.expand {
-                                    true => (40.0 * slot_height) as u16,
-                                    false => (slot_height * bounds.height as f32).floor() as u16,
+                                    true => weighted_cells(slot_height, EXPANDED_WEIGHT),
+                                    false => weighted_cells(slot_height, bounds.height),
                                 };
 
                                 let mut area = Rect::new(
@@ -620,7 +996,7 @@ impl Tree {
                             let used_area = area.width.saturating_sub(total_gap);
 
                             let slots = container.calculate_slots_width();
-                            let slot_width: f32 = used_area as f32 / slots as f32;
+                            let slot_width = used_area as f64 / slots;
 
                             // Pre-compute child widths using floor, then distribute remaining pixels fairly
                             let mut base_widths: Vec<u16> = Vec::with_capacity(len);
@@ -628,8 +1004,8 @@ impl Tree {
                             for i in 0..len {
                                 let bounds = container.node_bounds[i];
                                 let w = match bounds.expand {
-                                    true => (40.0 * slot_width).floor() as u16,
-                                    false => (slot_width * bounds.width as f32).floor() as u16,
+                                    true => weighted_cells(slot_width, EXPANDED_WEIGHT),
+                                    false => weighted_cells(slot_width, bounds.width),
                                 };
                                 base_widths.push(w);
                                 sum_widths = sum_widths.saturating_add(w);
@@ -649,8 +1025,13 @@ impl Tree {
                             }
 
                             let mut child_x = area.x;
+                            let right = container.area.right();
                             for (i, child) in container.children.iter().enumerate() {
-                                let width = widths[i];
+                                // Narrower than its gaps, the container can't fit every
+                                // child: the ones past its right edge get no columns rather
+                                // than an area outside of it.
+                                child_x = child_x.min(right);
+                                let width = widths[i].min(right - child_x);
                                 let mut area = Rect::new(
                                     child_x,
                                     container.area.y,
@@ -667,7 +1048,7 @@ impl Tree {
 
                                 // Ensure last child takes any 1px drift due to rounding
                                 if i == len - 1 {
-                                    area.width = container.area.x + container.area.width - area.x;
+                                    area.width = right - area.x;
                                 }
 
                                 self.stack.push((*child, area));
@@ -872,8 +1253,8 @@ impl Tree {
                 if let Some(bounds) = self.get_active_node_bounds_mut(Layout::Vertical) {
                     match resize_type {
                         Resize::Shrink => {
-                            if bounds.width > 1 {
-                                bounds.width -= 1;
+                            if bounds.width > MIN_WEIGHT {
+                                bounds.width = (bounds.width - 1.0).max(MIN_WEIGHT);
                             }
                         }
                         Resize::Grow => {
@@ -882,10 +1263,10 @@ impl Tree {
                                 (terminal_width as f32 * config.max_panel_width_percent) as usize
                             } else {
                                 config.max_panel_width
-                            };
+                            } as Weight;
 
                             if bounds.width < max_width {
-                                bounds.width += 1;
+                                bounds.width = (bounds.width + 1.0).min(max_width);
                             }
                         }
                     };
@@ -897,8 +1278,8 @@ impl Tree {
                 if let Some(bounds) = self.get_active_node_bounds_mut(Layout::Horizontal) {
                     match resize_type {
                         Resize::Shrink => {
-                            if bounds.height > 1 {
-                                bounds.height -= 1;
+                            if bounds.height > MIN_WEIGHT {
+                                bounds.height = (bounds.height - 1.0).max(MIN_WEIGHT);
                             }
                         }
                         Resize::Grow => {
@@ -907,10 +1288,10 @@ impl Tree {
                                 (terminal_height as f32 * config.max_panel_height_percent) as usize
                             } else {
                                 config.max_panel_height
-                            };
+                            } as Weight;
 
                             if bounds.height < max_height {
-                                bounds.height += 1;
+                                bounds.height = (bounds.height + 1.0).min(max_height);
                             }
                         }
                     };
@@ -962,10 +1343,12 @@ impl Tree {
     /// amount. Sizes are clamped so neither neighbour vanishes. Returns whether
     /// the layout changed.
     ///
-    /// The container's weights are rewritten to the splits' current sizes
-    /// (which keeps all the others exactly where they are) before the two
-    /// neighbours are adjusted. Any "focus mode" expansion in the container
-    /// ends, as the weights now describe the real sizes.
+    /// The container's weights are rewritten in proportion to the splits'
+    /// current sizes (which keeps all the others exactly where they are)
+    /// before the two neighbours are adjusted. The weights stay in the usual
+    /// unit (averaging [`DEFAULT_WEIGHT`]), so focus mode and keyboard
+    /// resizing keep working afterwards. Any "focus mode" expansion in the
+    /// container ends, as the weights now describe the real sizes.
     pub fn drag_divider(&mut self, divider: SplitDivider, row: u16, column: u16) -> bool {
         let SplitDivider {
             container, index, ..
@@ -1011,6 +1394,9 @@ impl Tree {
         else {
             return false;
         };
+        // Cells per weight unit, chosen so the average weight is DEFAULT_WEIGHT.
+        let total_cells: u32 = sizes.iter().map(|&s| s.max(1) as u32).sum();
+        let unit = sizes.len() as f64 * DEFAULT_WEIGHT / total_cells.max(1) as f64;
         for (i, bounds) in node.node_bounds.iter_mut().enumerate() {
             let size = if i == index {
                 new_first
@@ -1019,7 +1405,7 @@ impl Tree {
             } else {
                 sizes.get(i).copied().unwrap_or(1)
             };
-            let weight = size.max(1) as usize;
+            let weight = size.max(1) as f64 * unit;
             match layout {
                 Layout::Vertical => bounds.width = weight,
                 Layout::Horizontal => bounds.height = weight,
@@ -1173,6 +1559,90 @@ mod test {
     use super::*;
     use crate::editor::GutterConfig;
     use crate::DocumentId;
+
+    fn new_view() -> View {
+        View::new(DocumentId::default(), GutterConfig::default())
+    }
+
+    #[test]
+    fn tabs_have_their_own_views_layout_and_focus() {
+        let mut tree = Tree::new(Rect::new(0, 0, 100, 40));
+        let first = tree.insert(new_view());
+        let second = tree.split(new_view(), Layout::Vertical);
+        assert_eq!((tree.tab_count(), tree.active_tab()), (1_usize, 0_usize));
+
+        tree.new_tab();
+        assert!(
+            tree.is_empty(),
+            "a new tab has no views until one is inserted"
+        );
+        let third = tree.insert(new_view());
+        assert_eq!((tree.tab_count(), tree.active_tab()), (2_usize, 1_usize));
+        // only the tab shown: one view, the whole area
+        let shown: Vec<ViewId> = tree.views().map(|(view, _)| view.id).collect();
+        assert_eq!(shown, vec![third]);
+        assert_eq!(tree.get(third).area.width, 100_u16);
+        assert_eq!(tree.views_mut().count(), 1_usize);
+        assert_eq!(tree.all_views().count(), 3_usize);
+        assert_eq!(tree.tab_of(first), Some(0_usize));
+        assert_eq!(tree.tab_of(third), Some(1_usize));
+
+        // back: the first tab's focus and split come back
+        tree.switch_tab(0);
+        assert_eq!(tree.focus, second);
+        let mut shown: Vec<ViewId> = tree.views().map(|(view, _)| view.id).collect();
+        shown.sort();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(shown, expected);
+        assert_eq!(tree.tab_views(0), vec![first, second]);
+        assert_eq!(tree.tab_focus(1), Some(third));
+        tree.switch_tab(7);
+        assert_eq!(tree.active_tab(), 0_usize, "no such tab: nothing changes");
+    }
+
+    #[test]
+    fn a_tab_whose_last_view_goes_is_closed() {
+        let mut tree = Tree::new(Rect::new(0, 0, 100, 40));
+        let first = tree.insert(new_view());
+        tree.new_tab();
+        let second = tree.insert(new_view());
+        tree.new_tab();
+        let third = tree.insert(new_view());
+        assert_eq!(tree.tab_count(), 3_usize);
+
+        // a view of a tab not shown: that tab closes, the one shown stays shown
+        tree.remove(second);
+        assert_eq!(tree.tab_count(), 2_usize);
+        assert_eq!(tree.focus, third);
+        assert_eq!(tree.active_tab(), 1_usize);
+        assert!(!tree.contains(second));
+
+        // the shown tab's last view: the tab before it is shown
+        tree.remove(third);
+        assert_eq!(tree.tab_count(), 1_usize);
+        assert_eq!(tree.focus, first);
+        assert!(!tree.is_empty());
+
+        // the last tab's last view: the tree is empty (Helix quits)
+        tree.remove(first);
+        assert_eq!(tree.tab_count(), 1_usize);
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn a_tab_can_move() {
+        let mut tree = Tree::new(Rect::new(0, 0, 100, 40));
+        let first = tree.insert(new_view());
+        tree.new_tab();
+        let second = tree.insert(new_view());
+        tree.move_tab(0);
+        assert_eq!(tree.active_tab(), 0_usize);
+        assert_eq!(tree.tab_views(0), vec![second]);
+        assert_eq!(tree.tab_views(1), vec![first]);
+        tree.move_tab(9);
+        assert_eq!(tree.active_tab(), 1_usize);
+    }
 
     #[test]
     fn find_split_in_direction() {
@@ -1731,6 +2201,74 @@ mod test {
     }
 
     #[test]
+    fn docked_windows_sit_along_an_edge_at_their_size() {
+        let (mut tree, main) = new_tree(101, 40);
+        let other = tree.split(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            Layout::Vertical,
+        );
+        tree.focus = main;
+        // on the left, 30 columns: the others share the rest; the focus stays
+        let left = tree.dock(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            DockSide::Left,
+            30,
+        );
+        assert_eq!(tree.focus, main);
+        assert_eq!(tree.get(left).area.x, 0);
+        assert_eq!(tree.get(left).area.width, 30);
+        assert_eq!(tree.get(left).area.height, 40);
+        assert!(tree.get(main).area.x > 30);
+        let widths =
+            tree.get(left).area.width + tree.get(main).area.width + tree.get(other).area.width;
+        assert_eq!(widths, 99, "101 columns, two 1-column gaps");
+
+        // at the bottom: across the whole width, under all of them
+        let bottom = tree.dock(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            DockSide::Bottom,
+            8,
+        );
+        assert_eq!(tree.get(bottom).area.height, 8);
+        assert_eq!(tree.get(bottom).area.width, 101);
+        assert_eq!(tree.get(bottom).area.y, 32);
+        assert_eq!(tree.get(left).area.height, 32);
+        assert_eq!(tree.get(left).area.width, 30);
+        assert_eq!(tree.views().count(), 4_usize);
+
+        // closing it gives the room back
+        tree.remove(bottom);
+        assert_eq!(tree.get(left).area.height, 40);
+
+        // too big a size: half the width at most
+        let right = tree.dock(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            DockSide::Right,
+            500,
+        );
+        assert_eq!(tree.get(right).area.right(), 101);
+        assert!(
+            tree.get(right).area.width <= 51,
+            "{}",
+            tree.get(right).area.width
+        );
+        assert!(tree.get(main).area.width >= MIN_SPLIT_WIDTH);
+        assert!(tree.get(other).area.width >= MIN_SPLIT_WIDTH);
+    }
+
+    #[test]
+    fn a_docked_window_in_an_empty_tab_gets_the_focus() {
+        let mut tree = Tree::new(Rect::new(0, 0, 80, 20));
+        let docked = tree.dock(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            DockSide::Top,
+            5,
+        );
+        assert_eq!(tree.focus, docked);
+        assert_eq!(tree.get(docked).area.height, 20);
+    }
+
+    #[test]
     fn dragging_a_vertical_divider_resizes_both_neighbours() {
         let (mut tree, left) = new_tree(101, 40);
         let right = tree.split(
@@ -1815,10 +2353,80 @@ mod test {
     }
 
     #[test]
+    fn focus_mode_after_dragging_grows_the_focused_split() {
+        let (mut tree, left) = new_tree(101, 40);
+        let right = tree.split(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            Layout::Vertical,
+        );
+        let gap = tree.get(left).area.right();
+        let divider = tree.divider_at(10, gap).expect("divider on the gap");
+        assert!(tree.drag_divider(divider, 10, 60));
+        assert_eq!(tree.get(left).area.width, 60);
+        assert_eq!(tree.get(right).area.width, 40);
+
+        // Focus mode must enlarge the focused split, never shrink it.
+        tree.focus = left;
+        tree.toggle_focus_window();
+        assert!(tree.get(left).area.width > 60);
+        tree.toggle_focus_window();
+        assert_eq!(tree.get(left).area.width, 60);
+
+        tree.focus = right;
+        tree.toggle_focus_window();
+        assert!(tree.get(right).area.width > 40);
+        tree.toggle_focus_window();
+        assert_eq!(tree.get(right).area.width, 40);
+    }
+
+    #[test]
+    fn keyboard_resize_still_works_after_dragging() {
+        let config = crate::editor::Config::default();
+        let (mut tree, left) = new_tree(101, 40);
+        let _right = tree.split(
+            View::new(DocumentId::default(), GutterConfig::default()),
+            Layout::Vertical,
+        );
+        let gap = tree.get(left).area.right();
+        let divider = tree.divider_at(10, gap).expect("divider on the gap");
+        assert!(tree.drag_divider(divider, 10, 60));
+
+        tree.focus = left;
+        tree.resize_buffer(Resize::Grow, Dimension::Width, &config);
+        assert!(tree.get(left).area.width > 60);
+        let grown = tree.get(left).area.width;
+        tree.resize_buffer(Resize::Shrink, Dimension::Width, &config);
+        assert!(tree.get(left).area.width < grown);
+    }
+
+    #[test]
     fn a_single_split_has_no_divider() {
         let (tree, view) = new_tree(80, 40);
         let area = tree.get(view).area;
         assert_eq!(tree.divider_at(area.bottom() - 1, area.right()), None);
         assert_eq!(tree.divider_at(area.bottom() - 1, 10), None);
+    }
+
+    #[test]
+    fn splits_narrower_than_their_gaps_stay_inside_the_tree() {
+        for width in [0, 1, 2, 3, 5] {
+            let (mut tree, _) = make_tree(Rect::new(0, 0, width, 10), Layout::Vertical, 6);
+            let hsplit = tree.split(
+                View::new(DocumentId::default(), GutterConfig::default()),
+                Layout::Horizontal,
+            );
+            tree.focus = hsplit;
+            tree.split(
+                View::new(DocumentId::default(), GutterConfig::default()),
+                Layout::Vertical,
+            );
+            for (view, _) in tree.views() {
+                assert!(
+                    view.area.right() <= width && view.area.bottom() <= 10,
+                    "width {width}: {:?}",
+                    view.area
+                );
+            }
+        }
     }
 }

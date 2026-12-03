@@ -87,10 +87,25 @@ impl Display for Grapheme<'_> {
                 }
                 Ok(())
             }
-            Grapheme::Other { ref g } => {
-                write!(f, "{g}")
-            }
+            Grapheme::Other { ref g } => f.write_str(&render_grapheme(g)),
         }
+    }
+}
+
+/// Returns a terminal-safe representation of a grapheme while preserving its cell width.
+///
+/// Control characters are editable text, but writing them directly to a terminal can move the
+/// cursor or trigger terminal behavior without advancing the cell grid. Replace them with the
+/// one-cell replacement character when rendering.
+#[must_use]
+pub fn render_grapheme(g: &str) -> Cow<'_, str> {
+    if g.chars().any(char::is_control) {
+        g.chars()
+            .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+            .collect::<String>()
+            .into()
+    } else {
+        g.into()
     }
 }
 
@@ -228,6 +243,10 @@ pub fn nth_prev_folded_grapheme_boundary(
     annotations.reset_pos(char_idx, |fold| fold.start.char);
 
     for _ in 0..n {
+        // Nothing before the start of the text: a huge count must not loop for ages.
+        if char_idx == 0 {
+            break;
+        }
         char_idx = prev_grapheme_boundary(slice, char_idx);
         if let Some(fold) = annotations.consume_prev(char_idx, |fold| fold.end.char) {
             char_idx = prev_grapheme_boundary(slice, fold.start.char)
@@ -260,7 +279,12 @@ pub fn nth_next_folded_grapheme_boundary(
         n -= 1;
     }
 
+    let len_chars = slice.len_chars();
     for _ in 0..n {
+        // Nothing after the end of the text: a huge count must not loop for ages.
+        if char_idx >= len_chars {
+            break;
+        }
         char_idx = next_grapheme_boundary(slice, char_idx);
         if let Some(fold) = annotations.consume_next(char_idx, |fold| fold.start.char) {
             char_idx = next_grapheme_boundary(slice, fold.end.char)
@@ -416,5 +440,59 @@ impl Display for GraphemeStr<'_> {
 impl Clone for GraphemeStr<'_> {
     fn clone(&self) -> Self {
         self.deref().to_owned().into()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use ropey::Rope;
+
+    #[test]
+    fn folded_grapheme_steps_with_a_huge_count_stop_at_the_text_edges() {
+        let text = Rope::from("ab\ncd");
+        let slice = text.slice(..);
+        let annotations = FoldAnnotations::new(None);
+        let started = std::time::Instant::now();
+
+        assert_eq!(
+            nth_next_folded_grapheme_boundary(slice, &annotations, 1, usize::MAX),
+            slice.len_chars()
+        );
+        assert_eq!(
+            nth_prev_folded_grapheme_boundary(slice, &annotations, 4, usize::MAX),
+            0
+        );
+        assert_eq!(
+            nth_next_folded_grapheme_boundary(slice, &annotations, 1, 2),
+            3
+        );
+        assert_eq!(
+            nth_prev_folded_grapheme_boundary(slice, &annotations, 4, 2),
+            2
+        );
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{grapheme_width, render_grapheme};
+    use std::borrow::Cow;
+
+    #[test]
+    fn render_control_characters_as_one_cell() {
+        for control in ["\0", "\x01", "\x1f", "\x7f"] {
+            let rendered = render_grapheme(control);
+            assert_eq!(rendered, "\u{FFFD}");
+            assert_eq!(grapheme_width(&rendered), 1);
+        }
+    }
+
+    #[test]
+    fn render_regular_graphemes_without_allocating() {
+        assert!(matches!(render_grapheme("hello"), Cow::Borrowed("hello")));
+        assert_eq!(render_grapheme("界"), "界");
     }
 }

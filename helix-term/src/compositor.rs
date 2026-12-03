@@ -7,6 +7,23 @@ use helix_view::graphics::{CursorKind, Rect};
 use tui::buffer::Buffer as Surface;
 
 pub type Callback = Box<dyn FnOnce(&mut Compositor, &mut Context)>;
+
+thread_local! {
+    /// Callbacks queued by code that only has a [`Context`], such as the
+    /// callback of a prompt running a static command. They run, in order,
+    /// once the event that queued them has been handled completely (and so
+    /// the prompt that ran them has closed).
+    static DEFERRED: std::cell::RefCell<Vec<Callback>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queues `callback` to run with the compositor after the current event.
+pub fn defer(callback: Callback) {
+    DEFERRED.with(|deferred| deferred.borrow_mut().push(callback));
+}
+
+fn take_deferred() -> Vec<Callback> {
+    DEFERRED.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()))
+}
 pub type SyncCallback = Box<dyn FnOnce(&mut Compositor, &mut Context) + Sync>;
 
 // Cursive-inspired
@@ -76,6 +93,12 @@ pub trait Component: Any + AnyComponent {
     fn id(&self) -> Option<&'static str> {
         None
     }
+
+    /// For the quickfix panel: visits its `count`th next (or previous) entry. `false` for
+    /// the other components.
+    fn quickfix_step(&mut self, _forward: bool, _count: usize, _cx: &mut Context) -> bool {
+        false
+    }
 }
 
 pub struct Compositor {
@@ -83,6 +106,8 @@ pub struct Compositor {
     area: Rect,
 
     pub(crate) last_picker: Option<Box<dyn Component>>,
+    /// The quickfix panel last closed, for `:copen` (see `ui::quickfix`).
+    pub(crate) last_quickfix: Option<Box<dyn Component>>,
     pub(crate) full_redraw: bool,
 }
 
@@ -92,6 +117,7 @@ impl Compositor {
             layers: Vec::new(),
             area,
             last_picker: None,
+            last_quickfix: None,
             full_redraw: false,
         }
     }
@@ -125,6 +151,28 @@ impl Compositor {
         } else {
             self.push(Box::new(layer))
         }
+    }
+
+    /// Adds a layer right above the editor (under the layers already above it): a part of
+    /// the editor's frame, such as the quickfix panel, rather than something over it.
+    pub fn insert_above_editor(&mut self, mut layer: Box<dyn Component>) {
+        let size = self.size();
+        layer.required_size((size.width, size.height));
+        let index = self
+            .layers
+            .iter()
+            .position(|layer| layer.as_any().is::<crate::ui::EditorView>())
+            .map_or(self.layers.len(), |index| index + 1);
+        self.layers.insert(index, layer);
+    }
+
+    /// Visits the `count`th next (or previous) entry of the quickfix panel; `false` when no
+    /// panel is shown.
+    pub fn quickfix_step(&mut self, forward: bool, count: usize, cx: &mut Context) -> bool {
+        self.layers
+            .iter_mut()
+            .find(|layer| layer.id() == Some(crate::ui::quickfix::ID))
+            .is_some_and(|layer| layer.quickfix_step(forward, count, cx))
     }
 
     pub fn pop(&mut self) -> Option<Box<dyn Component>> {
@@ -181,19 +229,67 @@ impl Compositor {
             callback(self, cx)
         }
 
+        // callbacks queued while handling the event, which may queue more
+        loop {
+            let deferred = take_deferred();
+            if deferred.is_empty() {
+                break;
+            }
+            for callback in deferred {
+                callback(self, cx)
+            }
+        }
+
         consumed
     }
 
+    /// Runs the callbacks deferred outside of an event (plugin code run before a frame
+    /// opening a picker, say), and those they defer.
+    pub fn run_deferred(&mut self, cx: &mut Context) {
+        loop {
+            let deferred = take_deferred();
+            if deferred.is_empty() {
+                break;
+            }
+            for callback in deferred {
+                callback(self, cx)
+            }
+        }
+    }
+
     pub fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
-        // Check if there are prompt layers active and update EditorView
-        let has_prompt = self.has_component("helix_term::ui::prompt::Prompt");
+        // The terminal cursor goes where the top-most layer with a cursor puts it. When that
+        // is a layer above the editor (a prompt, the command line popup, a picker, ...) the
+        // editor draws its primary cursor itself, or it would not be seen at all. A layer that
+        // places a hidden cursor (the focused explorer tree) does so to make the editor's
+        // cursor disappear, so it does not count.
+        let cursor_above_editor = self
+            .layers
+            .iter()
+            .rev()
+            .take_while(|layer| !layer.as_any().is::<crate::ui::EditorView>())
+            .any(|layer| {
+                matches!(
+                    layer.cursor(area, cx.editor),
+                    (Some(_), kind) if kind != CursorKind::Hidden
+                )
+            });
 
         for layer in &mut self.layers {
-            // Update prompt state for EditorView
             if let Some(editor_view) = layer.as_any_mut().downcast_mut::<crate::ui::EditorView>() {
-                editor_view.prompt_active = has_prompt;
+                editor_view.prompt_active = cursor_above_editor;
             }
             layer.render(area, surface, cx);
+        }
+
+        // The info box of pending keys (the `space` menu and the like) goes over every layer:
+        // a panel above the editor, such as the explorer pinned on the right or floating, must
+        // not hide the keys it lists.
+        if cx.editor.config().auto_info {
+            if let Some(mut info) = cx.editor.autoinfo.take() {
+                info.render(area, surface, cx);
+                cx.editor.autoinfo = Some(info);
+            }
         }
     }
 
@@ -204,6 +300,13 @@ impl Compositor {
             }
         }
         (None, CursorKind::Hidden)
+    }
+
+    /// Whether a layer with the id `id` is open (a picker: `ui::picker::ID`).
+    pub fn has_id(&self, id: &str) -> bool {
+        self.layers
+            .iter()
+            .any(|component| component.id() == Some(id))
     }
 
     pub fn has_component(&self, type_name: &str) -> bool {
@@ -225,6 +328,14 @@ impl Compositor {
             .iter_mut()
             .find(|component| component.id() == Some(id))
             .and_then(|component| component.as_any_mut().downcast_mut())
+    }
+
+    /// Like [`Compositor::find_id`], for reading only.
+    pub fn get_id<T: 'static>(&self, id: &'static str) -> Option<&T> {
+        self.layers
+            .iter()
+            .find(|component| component.id() == Some(id))
+            .and_then(|component| component.as_any().downcast_ref())
     }
 
     pub fn need_full_redraw(&mut self) {

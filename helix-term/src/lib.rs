@@ -7,11 +7,14 @@ pub mod commands;
 pub mod compositor;
 pub mod config;
 pub mod events;
+pub mod fs_watch;
 pub mod health;
 pub mod job;
 pub mod keymap;
 pub mod logging;
+mod plugin_events;
 pub mod plugin_registry;
+pub mod remote;
 pub mod ui;
 
 #[cfg(not(windows))]

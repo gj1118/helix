@@ -72,6 +72,11 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
             append(&mut context.parts.left, span, base_style)
         });
     }
+    // Plugins' segments: after the left elements, after the center ones, before the right ones.
+    let plugin_segments = plugin_segments(context);
+    for span in plugin_segments.left {
+        append(&mut context.parts.left, span, base_style);
+    }
 
     surface.set_spans(
         viewport.x,
@@ -82,6 +87,9 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
 
     // Right side of the status line.
 
+    for span in plugin_segments.right {
+        append(&mut context.parts.right, span, base_style);
+    }
     for element_id in &config.statusline.right {
         let render = get_render_function(*element_id);
         (render)(context, |context, span| {
@@ -107,6 +115,9 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
             append(&mut context.parts.center, span, base_style)
         })
     }
+    for span in plugin_segments.center {
+        append(&mut context.parts.center, span, base_style);
+    }
 
     // Width of the empty space between the left and center area and between the center and right area.
     let spacing = 1u16;
@@ -121,6 +132,46 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
         &context.parts.center,
         center_width,
     );
+}
+
+/// The spans of plugins' status line segments, by position: those of every buffer and those
+/// of this window's buffer, by priority, each with a space on either side.
+#[derive(Default)]
+struct PluginSpans<'a> {
+    left: Vec<Span<'a>>,
+    center: Vec<Span<'a>>,
+    right: Vec<Span<'a>>,
+}
+
+fn plugin_segments<'a>(context: &RenderContext<'a>) -> PluginSpans<'a> {
+    use helix_view::editor::SegmentPosition;
+    let mut spans = PluginSpans::default();
+    let segments = &context.editor.plugin_statusline;
+    if segments.is_empty() {
+        return spans;
+    }
+    let doc = context.doc.id();
+    let mut shown: Vec<_> = segments
+        .iter()
+        .filter(|segment| segment.document.is_none_or(|id| id == doc))
+        .filter(|segment| !segment.text.is_empty())
+        .collect();
+    shown.sort_by_key(|segment| segment.priority);
+    for segment in shown {
+        let style = segment
+            .scope
+            .as_deref()
+            .map(|scope| context.editor.theme.get(scope))
+            .unwrap_or_default()
+            .patch(segment.style);
+        let span = Span::styled(format!(" {} ", segment.text), style);
+        match segment.position {
+            SegmentPosition::Left => spans.left.push(span),
+            SegmentPosition::Center => spans.center.push(span),
+            SegmentPosition::Right => spans.right.push(span),
+        }
+    }
+    spans
 }
 
 fn append<'a>(buffer: &mut Spans<'a>, mut span: Span<'a>, base_style: Style) {
@@ -162,6 +213,8 @@ where
         helix_view::editor::StatusLineElement::CurrentWorkingDirectory => render_cwd,
         helix_view::editor::StatusLineElement::CodeActionHint => render_code_action_hint,
         helix_view::editor::StatusLineElement::FunctionName => render_function_name,
+        helix_view::editor::StatusLineElement::DebugSession => render_debug_session,
+        helix_view::editor::StatusLineElement::LanguageServers => render_language_servers,
     }
 }
 
@@ -355,7 +408,7 @@ where
                 write(
                     context,
                     Span::styled(
-                        format!(" {} ", icons.diagnostic().info()),
+                        icons.diagnostic().info().to_string(),
                         context.editor.theme.get("info"),
                     ),
                 );
@@ -515,14 +568,8 @@ fn render_file_name<'a, F>(context: &mut RenderContext<'a>, write: F)
 where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
-    let title = {
-        let rel_path = context.doc.relative_path();
-        let path = rel_path
-            .as_ref()
-            .map(|p| p.to_string_lossy())
-            .unwrap_or_else(|| SCRATCH_BUFFER_NAME.into());
-        format!(" {} ", path)
-    };
+    // the relative path, or the title of a buffer without file (a diff's old version...)
+    let title = format!(" {} ", context.doc.display_name());
 
     write(context, title.into());
 }
@@ -532,11 +579,17 @@ where
     F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
 {
     let title = {
-        let path = context
-            .doc
-            .path()
-            .as_ref()
-            .map_or_else(|| SCRATCH_BUFFER_NAME.into(), |p| p.to_string_lossy());
+        let path = context.doc.path().as_ref().map_or_else(
+            || {
+                context
+                    .doc
+                    .title
+                    .as_deref()
+                    .unwrap_or(SCRATCH_BUFFER_NAME)
+                    .into()
+            },
+            |p| p.to_string_lossy(),
+        );
         format!(" {} ", path)
     };
 
@@ -577,6 +630,7 @@ where
         let path = rel_path
             .as_ref()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy()))
+            .or_else(|| context.doc.title.as_deref().map(Into::into))
             .unwrap_or_else(|| SCRATCH_BUFFER_NAME.into());
         format!(" {} ", path)
     };
@@ -617,6 +671,39 @@ where
     };
 
     write(context, vcs.into());
+}
+
+fn render_debug_session<'a, F>(context: &mut RenderContext<'a>, write: F)
+where
+    F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
+{
+    let sessions = &context.editor.debug_adapters;
+    let Some(session) = sessions.get_active_client() else {
+        return;
+    };
+    let mut text = format!(" dbg {} {}", session.display_name(), session.state_label());
+    if sessions.len() > 1 {
+        text.push_str(&format!(" ({} sessions)", sessions.len()));
+    }
+    text.push(' ');
+    write(context, text.into())
+}
+
+/// The language server of the buffer: the first running one in the order of the language's
+/// `language-servers`, with `+N` for the N others (` rust-analyzer +1 `). Nothing without one.
+fn render_language_servers<'a, F>(context: &mut RenderContext<'a>, write: F)
+where
+    F: Fn(&mut RenderContext<'a>, Span<'a>) + Copy,
+{
+    let mut servers = context.doc.language_servers();
+    let Some(first) = servers.next() else {
+        return;
+    };
+    let text = match servers.count() {
+        0 => format!(" {} ", first.name()),
+        others => format!(" {} +{others} ", first.name()),
+    };
+    write(context, text.into());
 }
 
 fn render_register<'a, F>(context: &mut RenderContext<'a>, write: F)
@@ -668,7 +755,10 @@ where
         if let Some(icon) = icons.kind().get("function") {
             let glyph = icon.glyph();
             if let Some(style) = icon.color().map(|color| Style::default().fg(color)) {
-                write(context, Span::styled(format!(" {} {}", glyph, name), style));
+                write(
+                    context,
+                    Span::styled(format!(" {} {} ", glyph, name), style),
+                );
             } else {
                 write(context, format!(" {} {} ", glyph, name).into());
             }

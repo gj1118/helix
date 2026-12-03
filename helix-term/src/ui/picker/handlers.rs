@@ -7,9 +7,9 @@ use std::{
 use helix_event::AsyncHook;
 use tokio::time::Instant;
 
-use crate::{job, ui::overlay::Overlay};
+use crate::job;
 
-use super::{CachedPreview, DynQueryCallback, Picker};
+use super::{find_picker, CachedPreview, DynQueryCallback};
 
 pub(super) struct PreviewHighlightHandler<T: 'static + Send + Sync, D: 'static + Send + Sync> {
     trigger: Option<Arc<Path>>,
@@ -54,10 +54,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook
         };
 
         job::dispatch_blocking(move |editor, compositor| {
-            let Some(Overlay {
-                content: picker, ..
-            }) = compositor.find::<Overlay<Picker<T, D>>>()
-            else {
+            let Some(picker) = find_picker::<T, D>(compositor) else {
                 return;
             };
 
@@ -82,15 +79,22 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook
                     Ok(syntax) => syntax,
                     Err(err) => {
                         log::info!("highlighting picker preview failed: {err}");
+                        // Show the preview as plain text, rather than asking for the
+                        // highlighting (and failing) again on every frame.
+                        job::dispatch_blocking(move |_editor, compositor| {
+                            if let Some(CachedPreview::Document(doc)) =
+                                find_picker::<T, D>(compositor)
+                                    .and_then(|picker| picker.preview_cache.get_mut(&path))
+                            {
+                                doc.language = None;
+                            }
+                        });
                         return;
                     }
                 };
 
                 job::dispatch_blocking(move |editor, compositor| {
-                    let Some(Overlay {
-                        content: picker, ..
-                    }) = compositor.find::<Overlay<Picker<T, D>>>()
-                    else {
+                    let Some(picker) = find_picker::<T, D>(compositor) else {
                         log::info!("picker closed before syntax highlighting finished");
                         return;
                     };
@@ -105,7 +109,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook
                         doc,
                     );
                     doc.replace_diagnostics(diagnostics, &[], None);
-                    doc.syntax = Some(syntax);
+                    doc.set_syntax(Some(syntax));
                 });
             });
         });
@@ -115,6 +119,9 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook
 pub(super) struct DynamicQueryChange {
     pub query: Arc<str>,
     pub is_paste: bool,
+    /// Run the query again even if it is the one that was requested last
+    /// (used to refresh results after the underlying data changed).
+    pub force: bool,
 }
 
 pub(super) struct DynamicQueryHandler<T: 'static + Send + Sync, D: 'static + Send + Sync> {
@@ -142,8 +149,12 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook for DynamicQu
     type Event = DynamicQueryChange;
 
     fn handle_event(&mut self, change: Self::Event, _timeout: Option<Instant>) -> Option<Instant> {
-        let DynamicQueryChange { query, is_paste } = change;
-        if query == self.last_query {
+        let DynamicQueryChange {
+            query,
+            is_paste,
+            force,
+        } = change;
+        if !force && query == self.last_query {
             // If the search query reverts to the last one we requested, no need to
             // make a new request.
             self.query = None;
@@ -167,10 +178,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> AsyncHook for DynamicQu
         let callback = self.callback.clone();
 
         job::dispatch_blocking(move |editor, compositor| {
-            let Some(Overlay {
-                content: picker, ..
-            }) = compositor.find::<Overlay<Picker<T, D>>>()
-            else {
+            let Some(picker) = find_picker::<T, D>(compositor) else {
                 return;
             };
             // Increment the version number to cancel any ongoing requests.

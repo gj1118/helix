@@ -4,7 +4,7 @@
 | `:exit!`, `:x!`, `:xit!` | Force write changes to disk, creating necessary subdirectories, if the buffer is modified and then quit. Accepts an optional path (:exit! some/path.txt). |
 | `:quit`, `:q` | Close the current view. |
 | `:quit!`, `:q!` | Force close the current view, ignoring unsaved changes. |
-| `:open`, `:o`, `:edit`, `:e` | Open a file from disk into the current view. |
+| `:open`, `:o`, `:edit`, `:e` | Open a file from disk into the current view, or an http(s) URL in a buffer of its own. |
 | `:buffer-close`, `:bc`, `:bclose` | Close the current buffer. |
 | `:buffer-close!`, `:bc!`, `:bclose!` | Close the current buffer forcefully, ignoring unsaved changes. |
 | `:buffer-close-others`, `:bco`, `:bcloseother` | Close all buffers but the currently focused one. |
@@ -50,6 +50,10 @@
 | `:show-directory`, `:pwd` | Show the current working directory. |
 | `:encoding` | Set encoding. Based on `https://encoding.spec.whatwg.org`. |
 | `:character-info`, `:char` | Get info about the character under the primary cursor. |
+| `:restore-change` | Restore the changes touched by the selections from HEAD. |
+| `:file-history` | Browse the commits that changed the current file. |
+| `:git-history`, `:vcs-history` | Browse the repository's commits and the files they changed. |
+| `:blame` | Show the commit that last changed the current line, with copy actions. |
 | `:reload`, `:rl` | Discard changes and reload from the source file. |
 | `:reload-all`, `:rla` | Discard changes and reload all documents from the source files. |
 | `:update`, `:u` | Write changes only if the file has been modified. |
@@ -80,7 +84,12 @@
 | `:reload-all-plugins` | Reload all plugins. |
 | `:config-open` | Open the user config.toml file. |
 | `:config-open-workspace` | Open the workspace config.toml file. |
+| `:snippet-insert` | Insert the snippet with the given name at the selections. |
+| `:snippets-open` | Open snippets.toml, or snippets/<file> in the user config directory. |
+| `:snippets-open-workspace` | Open .helix/snippets.toml, or .helix/snippets/<file> of the workspace. |
+| `:snippets-reload` | Reload the user and workspace snippets from disk. |
 | `:log-open` | Open the helix log file. |
+| `:open-url` | Open a URL with the system's opener: the browser for a web page. |
 | `:insert-output` | Run shell command, inserting output before each selection. |
 | `:append-output` | Run shell command, appending output after each selection. |
 | `:pipe`, `:\|` | Pipe each selection to the shell command. |
@@ -90,6 +99,9 @@
 | `:clear-register` | Clear given register. If no argument is provided, clear all registers. |
 | `:set-register` | Set contents of the given register. |
 | `:redraw` | Clear and re-render the whole UI |
+| `:scrollbar-toggle` | Show or hide the scrollbar on the right of each view, for this session. |
+| `:scrollbar-show` | Show the scrollbar on the right of each view, for this session. |
+| `:scrollbar-hide` | Hide the scrollbar on the right of each view, for this session. |
 | `:move`, `:mv` | Move the current buffer and its corresponding file to a different path |
 | `:move!`, `:mv!` | Move the current buffer and its corresponding file to a different path creating necessary subdirectories |
 | `:yank-diagnostic` | Yank diagnostic(s) under primary cursor to register, or clipboard by default |
@@ -98,6 +110,22 @@
 | `:fold` | Fold text. |
 | `:unfold` | Unfold text. |
 | `:noop` | Does nothing. |
+| `:quickfix` | Show the quickfix panel with the focus (the last list it showed, or the quicklist), or hide it when it is open |
+| `:copen`, `:quickfix-open` | Show the quickfix panel: focus it, or show the last list it showed again, or the quicklist. |
+| `:cclose`, `:quickfix-close` | Close the quickfix panel. |
+| `:tab-new`, `:tabnew`, `:tabedit`, `:tabe` | Open a new tab page, with the file given or an empty buffer. |
+| `:tab-close`, `:tabclose`, `:tabc` | Close the tab page shown (its windows; not the last tab). |
+| `:tab-only`, `:tabonly`, `:tabo` | Close every tab page but the one shown. |
+| `:location-list`, `:lopen`, `:lop`, `:llist` | Show the location list of the window (its own list of locations), in a picker or the quickfix panel. |
+| `:location-list-next`, `:lnext`, `:lne` | Go to the next entry of the window's location list. |
+| `:location-list-previous`, `:lprevious`, `:lprev`, `:lp`, `:lN` | Go to the previous entry of the window's location list. |
+| `:location-list-add`, `:ladd` | Add the cursor's place to the window's location list. |
+| `:location-list-clear`, `:lclear` | Empty the window's location list. |
+| `:location-list-diagnostics`, `:ldiagnostics`, `:ldiag` | Put the diagnostics of the buffer in the window's location list. |
+| `:tab-next`, `:tabnext`, `:tabn` | Show the next tab page, or tab page N (1-based) when given. |
+| `:tab-previous`, `:tabprevious`, `:tabp`, `:tabN` | Show the previous tab page (N tab pages back when given). |
+| `:tab-move`, `:tabmove` | Move the tab page shown to position N (1-based; the last without N). |
+| `:undo-tree`, `:undotree` | Show the undo tree in a picker: every revision of the buffer, branches included, each previewed. Enter turns the buffer into the one under the cursor. |
 | `:notifications-history`, `:notif-history`, `:nh` | Show notification history. |
 | `:notifications-clear`, `:notif-clear`, `:nc` | Clear notification history. |
 | `:notifications-dismiss`, `:notif-dismiss`, `:nd` | Dismiss all active notifications. |
@@ -106,13 +134,16 @@
 | `:workspace-untrust` | Revoke the current workspace's trust grant or exclusion. |
 | `:workspace-exclude` | Mark the current workspace as never-prompt. Never prompts for trust again. |
 | `:reload-history` | Reload history files for persistent state |
-| `:explorer-toggle` | Toggle the explorer file tree panel |
+| `:diff` | Show a side-by-side diff of two files: `:diff <old> <new>`, or `:diff <old>` against the current buffer. The old version is a read-only snapshot on the left, the new one an editable buffer on the right |
+| `:diff-buffers` | Show a side-by-side diff of two buffers: `:diff-buffers <old> [<new>]` (by name or path; the new one defaults to the current buffer). The old one is shown as a snapshot taken now |
+| `:diff-git` | Show a side-by-side diff of the current file and its version in git: the index by default (what `git diff` shows), or a revision (`:diff-git HEAD`, `:diff-git main`) |
+| `:diff-review` | Review the changed files in side-by-side diffs, one after the other (`]f` / `[f`): against git as `git status` lists them, or `:diff-review <revision>` for the files changed since a revision |
+| `:diff-commit` | Commit what is staged: writes the message (in a split, the changed files in the quickfix panel when enabled), which :w commits |
+| `:diff-merge` | Resolve the merge conflicts of the current file: your version, the result and theirs side by side (>> yours, << theirs, gb both; :w marks it resolved) |
+| `:diff-close` | Close the side-by-side diff of the current window (the right side's buffer stays) |
+| `:explorer` | Show the explorer on the side set by [editor.explorer] side (left, right or floating), or hide it when it is open |
 | `:explorer-focus` | Focus the explorer file tree panel (opening it if hidden) |
-| `:explorer-left` | Show the explorer panel pinned to the editor's left edge |
-| `:explorer-right` | Show the explorer panel pinned to the editor's right edge |
-| `:explorer-float` | Show the explorer panel as a floating window over the editor |
-| `:explorer-float-toggle` | Toggle the explorer panel as a floating window, independently of the pinned panel |
-| `:explorer-float-reset` | Forget the floating explorer window's mouse-set position and size, going back to the config |
+| `:explorer-float` | Show the explorer as a floating window, or hide it when it is one |
 | `:explorer-refresh` | Reload expanded directories in the explorer panel from disk |
 | `:explorer-reveal` | Reveal and select the current file in the explorer panel |
 | `:explorer-width` | Set the width of the pinned explorer panel in columns |

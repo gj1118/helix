@@ -1,7 +1,7 @@
-use std::cmp::min;
+use std::{borrow::Cow, cmp::min};
 
 use helix_core::doc_formatter::{DocumentFormatter, FormattedGrapheme, GraphemeSource, TextFormat};
-use helix_core::graphemes::Grapheme;
+use helix_core::graphemes::{render_grapheme, Grapheme};
 use helix_core::str_utils::char_to_byte_idx;
 use helix_core::syntax::{self, HighlightEvent, Highlighter, OverlayHighlights};
 use helix_core::text_annotations::TextAnnotations;
@@ -36,7 +36,7 @@ pub fn render_document(
     doc: &Document,
     offset: ViewPosition,
     doc_annotations: &TextAnnotations,
-    syntax_highlighter: Option<Highlighter<'_>>,
+    syntax_highlighter: Option<SyntaxHighlights<'_>>,
     overlay_highlights: Vec<syntax::OverlayHighlights>,
     theme: &Theme,
     decorations: DecorationManager,
@@ -68,7 +68,7 @@ pub fn render_text(
     anchor: usize,
     text_fmt: &TextFormat,
     text_annotations: &TextAnnotations,
-    syntax_highlighter: Option<Highlighter<'_>>,
+    syntax_highlighter: Option<SyntaxHighlights<'_>>,
     overlay_highlights: Vec<syntax::OverlayHighlights>,
     theme: &Theme,
     mut decorations: DecorationManager,
@@ -94,7 +94,27 @@ pub fn render_text(
     let mut last_line_indent_level = 0;
     let mut reached_view_top = false;
 
+    // the columns drawn (without soft wrap, lines go past them on both sides)
+    let first_col = renderer.offset.col;
+    let end_col = first_col.saturating_add(renderer.viewport.width as usize);
+
     loop {
+        // Without soft wrap, the plain text left of the view and right of it (a long line) is
+        // moved past without being drawn grapheme by grapheme: to the first column drawn, or to
+        // the end of the line. It stops before what decorations wait for.
+        if reached_view_top && !text_fmt.soft_wrap {
+            let col = formatter.next_visual_pos().col;
+            let col_limit = if col < first_col {
+                first_col
+            } else if col >= end_col {
+                usize::MAX
+            } else {
+                0
+            };
+            if col_limit > col {
+                formatter.skip_plain_text(decorations.next_anchor(), col_limit);
+            }
+        }
         let Some(mut grapheme) = formatter.next() else {
             break;
         };
@@ -176,8 +196,11 @@ pub fn render_text(
         last_line_end = grapheme.visual_pos.col + grapheme_width;
     }
 
-    renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
-    decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
+    // (no line was drawn in a view without rows: there is none to hang virtual lines from)
+    if last_line_pos.doc_line != usize::MAX {
+        renderer.draw_indent_guides(last_line_indent_level, last_line_pos.visual_line);
+        decorations.render_virtual_lines(renderer, last_line_pos, last_line_end)
+    }
 }
 
 #[derive(Debug)]
@@ -352,14 +375,16 @@ impl<'a> TextRenderer<'a> {
             Grapheme::Tab { width } => {
                 is_tab = true;
                 let grapheme_tab_width = char_to_byte_idx(tab, width);
-                &tab[..grapheme_tab_width]
+                Cow::Borrowed(&tab[..grapheme_tab_width])
             }
             // TODO special rendering for other whitespaces?
-            Grapheme::Other { ref g } if g == " " && !grapheme.source.is_eof() => space,
-            Grapheme::Other { ref g } if g == "\u{00A0}" => nbsp,
-            Grapheme::Other { ref g } if g == "\u{202F}" => nnbsp,
-            Grapheme::Other { ref g } => g,
-            Grapheme::Newline => &self.newline,
+            Grapheme::Other { ref g } if g == " " && !grapheme.source.is_eof() => {
+                Cow::Borrowed(space)
+            }
+            Grapheme::Other { ref g } if g == "\u{00A0}" => Cow::Borrowed(nbsp),
+            Grapheme::Other { ref g } if g == "\u{202F}" => Cow::Borrowed(nnbsp),
+            Grapheme::Other { ref g } => render_grapheme(g),
+            Grapheme::Newline => Cow::Borrowed(self.newline.as_str()),
         };
 
         let in_bounds = self.column_in_bounds(position.col, width);
@@ -373,9 +398,9 @@ impl<'a> TextRenderer<'a> {
                 // across the whole tab and avoids the redraw diff clipping
                 // `render-whitespace` pads. A single `set_grapheme` would pack
                 // them into one wide cell and leave the rest unstyled.
-                self.surface.set_tab(x, y, grapheme, style);
+                self.surface.set_tab(x, y, &grapheme, style);
             } else {
-                self.surface.set_grapheme(x, y, grapheme, width, style);
+                self.surface.set_grapheme(x, y, &grapheme, width, style);
             }
         } else if cut_off_start != 0 && cut_off_start < width {
             // partially on screen
@@ -426,33 +451,34 @@ impl<'a> TextRenderer<'a> {
         }
     }
 
+    /// The surface row of row `y` of the text area, or `None` if it is scrolled out of view.
+    /// The row of the screen of the text's row `y` (`None` above the view).
+    pub(crate) fn surface_row(&self, y: u16) -> Option<u16> {
+        let row = (y as usize).checked_sub(self.offset.row)?;
+        Some(row as u16 + self.viewport.y)
+    }
+
     pub fn set_string(&mut self, x: u16, y: u16, string: &str, style: Style) {
-        if (y as usize) < self.offset.row {
-            return;
+        if let Some(y) = self.surface_row(y) {
+            self.surface.set_string(x, y, string, style)
         }
-        let y = y - self.offset.row as u16;
-        self.surface
-            .set_string(x, y + self.viewport.y, string, style)
     }
 
     pub fn set_stringn(&mut self, x: u16, y: u16, string: &str, width: usize, style: Style) {
-        if (y as usize) < self.offset.row {
-            return;
+        if let Some(y) = self.surface_row(y) {
+            self.surface.set_stringn(x, y, string, width, style);
         }
-        let y = y - self.offset.row as u16;
-        self.surface
-            .set_stringn(x, y + self.viewport.y, string, width, style);
     }
 
     /// Sets the style of an area **within the text viewport* this accounts
     /// both for the renderers vertical offset and its viewport
     pub fn set_style(&mut self, mut area: Rect, style: Style) {
-        let offset = self.offset.row as u16;
-        if area.y < offset {
-            area.height = area.height.saturating_sub(offset - area.y);
-            area.y = offset;
-        }
-        area.y = area.y - offset + self.viewport.y;
+        let top = area.y.max(self.offset.row as u16);
+        area.height = area.bottom().saturating_sub(top);
+        let Some(y) = self.surface_row(top) else {
+            return;
+        };
+        area.y = y;
         self.surface.set_style(area, style);
     }
 
@@ -467,13 +493,12 @@ impl<'a> TextRenderer<'a> {
         ellipsis: bool,
         truncate_start: bool,
     ) -> (u16, u16) {
-        if (y as usize) < self.offset.row {
+        let Some(surface_y) = self.surface_row(y) else {
             return (x, y);
-        }
-        let y = y - self.offset.row as u16;
+        };
         self.surface.set_string_truncated(
             x,
-            y + self.viewport.y,
+            surface_y,
             string,
             width,
             style,
@@ -483,8 +508,113 @@ impl<'a> TextRenderer<'a> {
     }
 }
 
+/// The syntax highlights of the text drawn: from the highlighter, or as recorded from one
+/// before (see [`RecordedHighlights`]).
+pub enum SyntaxHighlights<'h> {
+    Live(Highlighter<'h>),
+    Recorded {
+        highlights: std::sync::Arc<RecordedHighlights>,
+        /// The next event.
+        next: usize,
+    },
+}
+
+impl<'h> From<Highlighter<'h>> for SyntaxHighlights<'h> {
+    fn from(highlighter: Highlighter<'h>) -> Self {
+        Self::Live(highlighter)
+    }
+}
+
+impl From<std::sync::Arc<RecordedHighlights>> for SyntaxHighlights<'_> {
+    fn from(highlights: std::sync::Arc<RecordedHighlights>) -> Self {
+        Self::Recorded {
+            highlights,
+            next: 0,
+        }
+    }
+}
+
+impl SyntaxHighlights<'_> {
+    fn next_event_offset(&self) -> u32 {
+        match self {
+            Self::Live(highlighter) => highlighter.next_event_offset(),
+            Self::Recorded { highlights, next } => highlights
+                .events
+                .get(*next)
+                .map_or(u32::MAX, |event| event.offset),
+        }
+    }
+
+    /// The next event and the highlights it sets, as the highlighter's `advance`.
+    fn advance(
+        &mut self,
+        mut each: impl FnMut(HighlightEvent, &mut dyn Iterator<Item = syntax::Highlight>),
+    ) {
+        match self {
+            Self::Live(highlighter) => {
+                let (event, mut highlights) = highlighter.advance();
+                each(event, &mut highlights);
+            }
+            Self::Recorded { highlights, next } => {
+                let Some(event) = highlights.events.get(*next) else {
+                    return;
+                };
+                *next += 1;
+                let list = &highlights.highlights[event.highlights.clone()];
+                each(event.event, &mut list.iter().copied());
+            }
+        }
+    }
+}
+
+/// The events of a highlighter over a range of the text, all of them: drawn again and again
+/// while the text, its syntax tree and the range stay the same (a cursor moving within the
+/// lines in view), without running the queries again.
+#[derive(Debug, Default)]
+pub struct RecordedHighlights {
+    events: Vec<RecordedEvent>,
+    /// The highlights of every event, one after the other.
+    highlights: Vec<syntax::Highlight>,
+}
+
+#[derive(Debug)]
+struct RecordedEvent {
+    /// Where it happens (a byte of the text).
+    offset: u32,
+    event: HighlightEvent,
+    /// Its highlights in [`RecordedHighlights::highlights`].
+    highlights: std::ops::Range<usize>,
+}
+
+impl RecordedHighlights {
+    /// Most events kept: a range that never ends is not recorded forever.
+    const MAX_EVENTS: usize = 1 << 20;
+
+    /// Runs `highlighter` to its end. `None` when it has too many events (drawn live then).
+    pub fn record(mut highlighter: Highlighter<'_>) -> Option<Self> {
+        let mut recorded = Self::default();
+        loop {
+            let offset = highlighter.next_event_offset();
+            if offset == u32::MAX {
+                return Some(recorded);
+            }
+            if recorded.events.len() >= Self::MAX_EVENTS {
+                return None;
+            }
+            let (event, highlights) = highlighter.advance();
+            let start = recorded.highlights.len();
+            recorded.highlights.extend(highlights);
+            recorded.events.push(RecordedEvent {
+                offset,
+                event,
+                highlights: start..recorded.highlights.len(),
+            });
+        }
+    }
+}
+
 struct SyntaxHighlighter<'h, 'r, 't> {
-    inner: Option<Highlighter<'h>>,
+    inner: Option<SyntaxHighlights<'h>>,
     text: RopeSlice<'r>,
     /// The character index of the next highlight event, or `usize::MAX` if the highlighter is
     /// finished.
@@ -496,7 +626,7 @@ struct SyntaxHighlighter<'h, 'r, 't> {
 
 impl<'h, 'r, 't> SyntaxHighlighter<'h, 'r, 't> {
     fn new(
-        inner: Option<Highlighter<'h>>,
+        inner: Option<SyntaxHighlights<'h>>,
         text: RopeSlice<'r>,
         theme: &'t Theme,
         text_style: Style,
@@ -534,14 +664,13 @@ impl<'h, 'r, 't> SyntaxHighlighter<'h, 'r, 't> {
             return;
         };
 
-        let (event, highlights) = highlighter.advance();
-        let base = match event {
-            HighlightEvent::Refresh => self.text_style,
-            HighlightEvent::Push => self.style,
-        };
-
-        self.style = highlights.fold(base, |acc, highlight| {
-            acc.patch(self.theme.highlight(highlight))
+        let (text_style, style, theme) = (self.text_style, &mut self.style, self.theme);
+        highlighter.advance(|event, highlights| {
+            let base = match event {
+                HighlightEvent::Refresh => text_style,
+                HighlightEvent::Push => *style,
+            };
+            *style = highlights.fold(base, |acc, highlight| acc.patch(theme.highlight(highlight)));
         });
         self.update_pos();
     }

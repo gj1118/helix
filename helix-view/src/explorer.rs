@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
+use nucleo::pattern::{CaseMatching, Normalization, Pattern as FuzzyPattern};
+use nucleo::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 
 use crate::graphics::Rect;
@@ -33,6 +35,17 @@ pub enum ExplorerSide {
     Floating,
 }
 
+/// How the lines that show the nesting of folders are drawn (`indent-guides-style`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndentGuidesStyle {
+    /// Two columns per level, thin lines (`│ ├ └`), none beside the top-level entries.
+    #[default]
+    Light,
+    /// Three columns per level (`│  ├─ └─`), on every row.
+    Full,
+}
+
 /// Configuration of the explorer panel (`[editor.explorer]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -41,13 +54,18 @@ pub struct ExplorerConfig {
     pub side: ExplorerSide,
     /// Width of the pinned panel in columns. Defaults to `30`.
     pub width: u16,
-    /// Width of the floating window in columns. Defaults to `40`.
-    pub floating_width: u16,
-    /// Height of the floating window in lines. Defaults to `20`.
-    pub floating_height: u16,
-    /// Column of the floating window's left edge. Centered when unset.
+    /// Width of the floating window in columns. Unset (the default): as wide as the
+    /// pickers, so it follows the size of the screen.
+    pub floating_width: Option<u16>,
+    /// Height of the floating window in lines. Unset (the default): as high as the
+    /// pickers.
+    pub floating_height: Option<u16>,
+    /// No longer used: the floating window is always centered. Still accepted so that
+    /// existing configs keep loading.
+    #[serde(skip_serializing)]
     pub floating_x: Option<u16>,
-    /// Row of the floating window's top edge. Centered when unset.
+    /// No longer used, see `floating_x`.
+    #[serde(skip_serializing)]
     pub floating_y: Option<u16>,
     /// Draw file type icons (honoring the global `[editor.icons]` settings).
     /// Defaults to `true`.
@@ -55,10 +73,42 @@ pub struct ExplorerConfig {
     /// Select the current buffer's file whenever the panel is opened.
     /// Defaults to `false`.
     pub auto_reveal: bool,
+    /// Open the explorer on the directory given on the command line (`hx .`), with the
+    /// keyboard in the tree, instead of a file picker. Defaults to `false` (the picker).
+    pub open_on_directory: bool,
     /// Show dotfiles. Defaults to `false`.
     pub show_hidden: bool,
     /// Sort directories before files. Defaults to `true`.
     pub directories_first: bool,
+    /// Mark changed files (and the folders that contain them) with their git status.
+    /// Defaults to `true`.
+    pub git_status: bool,
+    /// Draw the lines that show the nesting of folders. Without them the tree is indented by
+    /// two columns per level. Defaults to `true`.
+    pub indent_guides: bool,
+    /// How those lines are drawn: `light` (thin `│ ├ └`, two columns per level, none beside
+    /// the top-level entries) or `full` (`│  ├─ └─`, three columns per level). Defaults to
+    /// `light`.
+    pub indent_guides_style: IndentGuidesStyle,
+    /// The glyph at the right of a file with unsaved changes (its name takes
+    /// `ui.explorer.unsaved` too); `""`: none. Defaults to `"●"`.
+    pub unsaved: String,
+    /// Mark files with diagnostics of this severity or worse (and the folders that contain
+    /// them) with the glyph of the worst one (`[icons.diagnostic]`): `"hint"`, `"info"`,
+    /// `"warning"`, `"error"` or `"disable"`. Defaults to `"warning"`.
+    pub diagnostics: crate::annotations::diagnostics::DiagnosticFilter,
+    /// Dim the entries the ignore files hide (`.gitignore`, `.ignore`, `.git` itself...,
+    /// as `[editor.file-picker]` reads them), in `ui.explorer.ignored`, with
+    /// `[icons.vcs] ignored` at their right when it is set. Defaults to `true`.
+    pub ignored: bool,
+    /// Draw the line between the pinned panel and the editor (`ui.explorer.border`).
+    /// Without it the column is left in the panel's background. Defaults to `true`.
+    pub separator: bool,
+    /// Close the pinned panel when a file is opened from it (`l`/Enter, `v`/`s`, a double
+    /// click), like nvim-tree's `quit_on_open`. The floating window always closes. Defaults
+    /// to `false`: the panel stays, the keyboard goes to the file.
+    #[serde(alias = "auto-close", alias = "quit-on-open")]
+    pub close_on_open: bool,
 }
 
 impl Default for ExplorerConfig {
@@ -66,14 +116,25 @@ impl Default for ExplorerConfig {
         Self {
             side: ExplorerSide::Left,
             width: 30,
-            floating_width: 40,
-            floating_height: 20,
+            floating_width: None,
+            floating_height: None,
             floating_x: None,
             floating_y: None,
             icons: true,
             auto_reveal: false,
+            open_on_directory: false,
             show_hidden: false,
             directories_first: true,
+            git_status: true,
+            indent_guides: true,
+            indent_guides_style: IndentGuidesStyle::Light,
+            unsaved: "●".to_string(),
+            diagnostics: crate::annotations::diagnostics::DiagnosticFilter::Enable(
+                helix_core::diagnostic::Severity::Warning,
+            ),
+            ignored: true,
+            separator: true,
+            close_on_open: false,
         }
     }
 }
@@ -82,12 +143,100 @@ impl Default for ExplorerConfig {
 // Runtime state
 // ---------------------------------------------------------------------------
 
-/// An entry in the explorer clipboard. `cut` items are moved on paste,
-/// otherwise copied.
+/// The entries in the explorer clipboard (the marked entries, or the one under the cursor,
+/// when they were cut or copied). `cut` entries are moved on paste, otherwise copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerClipboard {
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
     pub cut: bool,
+}
+
+/// `paths` without those inside another of them (a folder's entries go with the folder),
+/// in order.
+pub fn outermost(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = paths.into_iter().collect();
+    paths.sort();
+    paths.dedup();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for path in paths {
+        // sorted: an ancestor comes right before its descendants
+        if !kept.last().is_some_and(|last| path.starts_with(last)) {
+            kept.push(path);
+        }
+    }
+    kept
+}
+
+/// What plugins see of the explorer and ask of it (`helix.explorer`). The explorer publishes
+/// its root and the path under its cursor when it draws, and carries out the requests then.
+#[derive(Debug, Default, Clone)]
+pub struct PluginExplorer {
+    /// The root of the tree (`None` until the explorer was shown).
+    pub root: Option<PathBuf>,
+    /// The path under the cursor.
+    pub selected: Option<PathBuf>,
+    /// Requests of plugins, carried out when the explorer draws next.
+    pub requests: Vec<ExplorerRequest>,
+    /// What plugins show on rows, by path: one decoration per plugin, in the order they were
+    /// set.
+    pub decorations: std::collections::HashMap<PathBuf, Vec<ExplorerDecoration>>,
+}
+
+impl PluginExplorer {
+    /// Sets the decoration of `decoration.plugin` on `path` (replacing its own there).
+    pub fn decorate(&mut self, path: PathBuf, decoration: ExplorerDecoration) {
+        let decorations = self.decorations.entry(path).or_default();
+        decorations.retain(|d| d.plugin != decoration.plugin);
+        decorations.push(decoration);
+    }
+
+    /// Removes the decoration of `plugin` on `path`.
+    pub fn undecorate(&mut self, plugin: &str, path: &std::path::Path) {
+        if let Some(decorations) = self.decorations.get_mut(path) {
+            decorations.retain(|d| d.plugin != plugin);
+            if decorations.is_empty() {
+                self.decorations.remove(path);
+            }
+        }
+    }
+
+    /// Removes the decorations of `plugin`.
+    pub fn clear_plugin(&mut self, plugin: &str) {
+        self.decorations.retain(|_, decorations| {
+            decorations.retain(|d| d.plugin != plugin);
+            !decorations.is_empty()
+        });
+    }
+}
+
+/// A request of a plugin to the explorer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerRequest {
+    /// Show `path` (expanding the folders above it) and put the cursor on it.
+    Reveal(PathBuf),
+    /// Read the folders again.
+    Refresh,
+}
+
+/// What a plugin shows on an explorer row: a text at its right, a color for the name, a text
+/// right after the name. Colors are `"#rrggbb"` or a theme key (`"diagnostic.error"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExplorerDecoration {
+    pub plugin: String,
+    /// The text at the right of the row (empty: none).
+    pub text: String,
+    /// Its `"#rrggbb"` color.
+    pub fg: Option<String>,
+    /// Its theme key, when `fg` is not set.
+    pub style: Option<String>,
+    /// The color of the name: `"#rrggbb"`.
+    pub name_fg: Option<String>,
+    /// The theme key of the name, when `name_fg` is not set.
+    pub name_style: Option<String>,
+    /// The text right after the name (empty: none).
+    pub after: String,
+    pub after_fg: Option<String>,
+    pub after_style: Option<String>,
 }
 
 /// Runtime explorer state owned by [`crate::Editor`]. The `Option` fields are
@@ -100,17 +249,13 @@ pub struct ExplorerState {
     /// Whether the panel has keyboard focus (tree navigation and file
     /// mutations only respond to keys while this is set).
     pub focused: bool,
-    /// Runtime side override (`:explorer-left` / `:explorer-right`). Only ever
-    /// holds a pinned side; the floating window is tracked by `floating`.
-    pub side: Option<ExplorerSide>,
-    /// Whether the panel is currently shown as a floating window. This is a
-    /// transient presentation of the one tree, owned by the floating toggle
-    /// (`:explorer-float-toggle`); closing the window clears it, so the pinned
-    /// panel's toggle never reopens a float.
+    /// Whether the panel is shown as a floating window although the config sets a
+    /// pinned side: a transient presentation of the one tree, owned by `:explorer-float`.
+    /// Closing the window clears it, so `:explorer` never reopens a float the config
+    /// doesn't ask for.
     pub floating: bool,
-    /// Position and size of the floating window as last set with the mouse.
-    /// Takes precedence over `floating-*` in the config and is kept across
-    /// sessions (see [`load_floating_geometry`]).
+    /// Position and size of the floating window as moved or resized with the mouse
+    /// while it is open. Forgotten when it closes: it opens centered every time.
     pub floating_geometry: Option<FloatGeometry>,
     /// Runtime width override (`:explorer-width`).
     pub width: Option<u16>,
@@ -119,12 +264,13 @@ pub struct ExplorerState {
 }
 
 impl ExplorerState {
-    /// Effective side of the panel.
+    /// Effective side of the panel: the config's (`[editor.explorer] side`), unless a
+    /// floating window of `:explorer-float` is open.
     pub fn side(&self, config: &ExplorerConfig) -> ExplorerSide {
         if self.floating {
             ExplorerSide::Floating
         } else {
-            self.side.unwrap_or(config.side)
+            config.side
         }
     }
 
@@ -133,6 +279,8 @@ impl ExplorerState {
         self.visible = false;
         self.focused = false;
         self.floating = false;
+        // The next floating window opens centered at its configured size.
+        self.floating_geometry = None;
     }
 
     /// Effective width of the pinned panel.
@@ -140,34 +288,35 @@ impl ExplorerState {
         self.width.unwrap_or(config.width)
     }
 
-    /// Effective width of the floating window.
-    pub fn floating_width(&self, config: &ExplorerConfig) -> u16 {
-        self.floating_geometry
-            .map_or(config.floating_width, |g| g.width)
-    }
-
-    /// Effective height of the floating window.
-    pub fn floating_height(&self, config: &ExplorerConfig) -> u16 {
-        self.floating_geometry
-            .map_or(config.floating_height, |g| g.height)
-    }
-
-    /// The floating window's frame (border included) inside `area`: the mouse
-    /// set geometry if there is one, else the `floating-*` config, centered
-    /// where no position is given. Always fits inside `area`.
-    pub fn floating_frame(&self, config: &ExplorerConfig, area: Rect) -> Rect {
-        let width = self
-            .floating_width(config)
-            .min(area.width.saturating_sub(2));
-        let height = self
-            .floating_height(config)
-            .min(area.height.saturating_sub(2));
-        let (x, y) = match self.floating_geometry {
-            Some(g) => (Some(g.x), Some(g.y)),
-            None => (config.floating_x, config.floating_y),
+    /// The floating window's frame (border included) inside `area`, the editor without
+    /// its status line and command line, sized and centered like the pickers
+    /// (`ui::overlay`): `percent` (width, height) of `area`. A `floating-width` /
+    /// `floating-height` in the config sets a fixed size instead, at most that, still
+    /// centered. While it is open, a mouse move or resize (`floating_geometry`) takes
+    /// over, kept inside `area`.
+    pub fn floating_frame(&self, config: &ExplorerConfig, area: Rect, percent: (u8, u8)) -> Rect {
+        let scaled = |size: u16, percent: u8| (size as u32 * percent.min(100) as u32 / 100) as u16;
+        let (max_width, max_height) = (
+            scaled(area.width, percent.0),
+            scaled(area.height, percent.1),
+        );
+        let (x, y, width, height) = match self.floating_geometry {
+            Some(g) => (g.x, g.y, g.width.min(area.width), g.height.min(area.height)),
+            None => {
+                let width = config
+                    .floating_width
+                    .map_or(max_width, |w| w.min(max_width));
+                let height = config
+                    .floating_height
+                    .map_or(max_height, |h| h.min(max_height));
+                (
+                    area.width.saturating_sub(width) / 2,
+                    area.height.saturating_sub(height) / 2,
+                    width,
+                    height,
+                )
+            }
         };
-        let x = x.unwrap_or(area.width.saturating_sub(width) / 2);
-        let y = y.unwrap_or(area.height.saturating_sub(height) / 2);
         Rect::new(
             area.x + x.min(area.width.saturating_sub(width)),
             area.y + y.min(area.height.saturating_sub(height)),
@@ -189,6 +338,8 @@ pub struct TreeParams {
     pub show_hidden: bool,
     pub directories_first: bool,
     pub scan: ScanOptions,
+    /// Find which entries the ignore files (`scan`'s) hide, when listing folders.
+    pub mark_ignored: bool,
 }
 
 /// Which ignore files the filter's recursive scan honors. Mirrors the file
@@ -234,6 +385,7 @@ impl TreeParams {
             show_hidden: state.show_hidden(config),
             directories_first: config.directories_first,
             scan: ScanOptions::default(),
+            mark_ignored: config.ignored,
         }
     }
 
@@ -267,6 +419,9 @@ pub struct Entry {
     pub is_parent: bool,
     /// Directories only: nothing (that would be listed) inside.
     pub is_empty: bool,
+    /// Hidden by the ignore files (`.gitignore`, ...) or inside such a folder, or `.git`
+    /// (only found with [`TreeParams::mark_ignored`]).
+    pub is_ignored: bool,
 }
 
 #[derive(Debug)]
@@ -279,6 +434,8 @@ struct Child {
     /// Directories only: whether it has nothing to list, as of the time its
     /// parent was loaded.
     is_empty: bool,
+    /// See [`Entry::is_ignored`].
+    is_ignored: bool,
 }
 
 #[derive(Debug)]
@@ -296,7 +453,7 @@ pub const MIN_FLOAT_WIDTH: u16 = 16;
 pub const MIN_FLOAT_HEIGHT: u16 = 6;
 
 /// Position and size of the floating window, in cells relative to the area it
-/// floats in. Saved between sessions.
+/// floats in, as set with the mouse while it is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatGeometry {
     pub x: u16,
@@ -399,37 +556,6 @@ impl FloatDrag {
             width: w.max(1) as u16,
             height: h.max(1) as u16,
         }
-    }
-}
-
-fn floating_geometry_path() -> PathBuf {
-    helix_loader::state_dir().join("explorer-float.toml")
-}
-
-/// The floating window geometry saved by an earlier session, if any.
-pub fn load_floating_geometry() -> Option<FloatGeometry> {
-    let text = fs::read_to_string(floating_geometry_path()).ok()?;
-    toml::from_str(&text).ok()
-}
-
-/// Saves (or, for `None`, forgets) the floating window geometry. It lives in
-/// the state directory rather than in `config.toml`, so the config file is
-/// never rewritten behind the user's back; `floating-width` and friends in the
-/// config remain the defaults until a window is moved or resized.
-pub fn save_floating_geometry(geometry: Option<FloatGeometry>) -> io::Result<()> {
-    let path = floating_geometry_path();
-    match geometry {
-        Some(geometry) => {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            let text = toml::to_string(&geometry).map_err(io::Error::other)?;
-            fs::write(path, text)
-        }
-        None => match fs::remove_file(path) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
-        },
     }
 }
 
@@ -537,31 +663,47 @@ fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
     p == pat.len()
 }
 
+/// The most patterns [`expand_braces`] makes: every group multiplies them, so a
+/// handful of groups would otherwise make millions (at every keystroke).
+const MAX_BRACE_EXPANSIONS: usize = 256;
+
 /// Expands `{a,b}` alternations (not nested) into plain patterns, so
-/// `*.{rs,toml}` becomes `*.rs` and `*.toml`.
+/// `*.{rs,toml}` becomes `*.rs` and `*.toml`. Groups that would make more than
+/// [`MAX_BRACE_EXPANSIONS`] patterns, and those after them, are kept literally.
 fn expand_braces(pattern: &str) -> Vec<String> {
-    if let Some(open) = pattern.find('{') {
-        if let Some(len) = pattern[open..].find('}') {
-            let close = open + len;
-            let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
-            return pattern[open + 1..close]
-                .split(',')
-                .flat_map(|alt| expand_braces(&format!("{head}{alt}{tail}")))
-                .collect();
+    let mut expanded = vec![String::new()];
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        let Some(len) = rest[open..].find('}') else {
+            break;
+        };
+        let close = open + len;
+        let alternatives: Vec<&str> = rest[open + 1..close].split(',').collect();
+        if expanded.len() * alternatives.len() > MAX_BRACE_EXPANSIONS {
+            break;
         }
+        let head = &rest[..open];
+        expanded = expanded
+            .iter()
+            .flat_map(|prefix| {
+                alternatives
+                    .iter()
+                    .map(move |alt| format!("{prefix}{head}{alt}"))
+            })
+            .collect();
+        rest = &rest[close + 1..];
     }
-    vec![pattern.to_string()]
+    for pattern in &mut expanded {
+        pattern.push_str(rest);
+    }
+    expanded
 }
 
-/// One compiled alternative of a [`Filter`].
+/// One glob alternative of a [`Filter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pattern {
     /// Lowercased pattern characters, for the glob matcher.
     chars: Vec<char>,
-    /// For plain queries, the lowercased text to look for. Substring search
-    /// over a string is far cheaper than the glob matcher, and plain queries
-    /// are what gets typed most.
-    needle: Option<String>,
     /// Match against the relative path instead of the entry name.
     on_path: bool,
 }
@@ -570,32 +712,52 @@ impl Pattern {
     fn glob(pattern: &str) -> Self {
         Self {
             chars: pattern.chars().flat_map(char::to_lowercase).collect(),
-            needle: None,
             on_path: pattern.contains('/'),
         }
     }
+}
 
-    fn substring(raw: &str) -> Self {
-        let needle = raw.to_lowercase();
-        Self {
-            chars: format!("*{needle}*").chars().collect(),
-            on_path: needle.contains('/'),
-            needle: Some(needle),
-        }
-    }
+/// How a [`Filter`] matches.
+#[derive(Debug, Clone)]
+enum FilterKind {
+    /// Wildcard query: whole-name glob match.
+    Glob(Vec<Pattern>),
+    /// Everything else: fuzzy matching and ranking, like the pickers.
+    Fuzzy {
+        pattern: Arc<FuzzyPattern>,
+        /// Match against the relative path instead of the entry name.
+        on_path: bool,
+    },
+}
+
+/// A matcher configured like the file pickers' (bonuses for path separators).
+pub fn new_matcher() -> Matcher {
+    Matcher::new(Config::DEFAULT.match_paths())
 }
 
 /// A parsed filter query for the explorer's input box.
 ///
-/// Matching is case-insensitive. A query with no wildcard characters
-/// (`* ? [ {`) matches as a substring, so typing `main` finds `main.rs`.
-/// Wildcard queries must match the whole name, e.g. `*.rs` or `test_*`. A
-/// pattern containing `/` is matched against the path relative to the tree
-/// root, any other pattern against the entry's own name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A query without wildcard characters (`* ? [ {`) is a fuzzy search, matched
+/// and ranked exactly like in the pickers: smart case (an uppercase letter
+/// makes it case sensitive), space separated terms that must all match, and
+/// the operators `^prefix`, `suffix$`, `'exact` and `!negated`. Typing `mnrs`
+/// finds `main.rs`. A query with wildcards is a glob that must match the
+/// whole name, e.g. `*.rs` or `test_*`, with `{a,b}` alternatives. A query
+/// containing `/` is matched against the path relative to the tree root, any
+/// other against the entry's own name.
+#[derive(Debug, Clone)]
 pub struct Filter {
-    patterns: Vec<Pattern>,
+    raw: String,
+    kind: FilterKind,
 }
+
+impl PartialEq for Filter {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for Filter {}
 
 impl Filter {
     /// Parses `raw`; blank input means "no filter".
@@ -604,42 +766,128 @@ impl Filter {
         if raw.is_empty() {
             return None;
         }
-        let patterns = if raw.contains(['*', '?', '[', '{']) {
-            expand_braces(raw)
-                .iter()
-                .map(|pattern| Pattern::glob(pattern))
-                .collect()
+        let kind = if raw.contains(['*', '?', '[', '{']) {
+            FilterKind::Glob(
+                expand_braces(raw)
+                    .iter()
+                    .map(|pattern| Pattern::glob(pattern))
+                    .collect(),
+            )
         } else {
-            vec![Pattern::substring(raw)]
+            FilterKind::Fuzzy {
+                pattern: Arc::new(FuzzyPattern::parse(
+                    raw,
+                    CaseMatching::Smart,
+                    Normalization::Smart,
+                )),
+                on_path: raw.contains('/'),
+            }
         };
-        Some(Self { patterns })
+        Some(Self {
+            raw: raw.to_string(),
+            kind,
+        })
+    }
+
+    /// The query text, trimmed.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// Whether this is a fuzzy (ranked) search rather than a glob.
+    pub fn is_fuzzy(&self) -> bool {
+        matches!(self.kind, FilterKind::Fuzzy { .. })
     }
 
     /// Whether an entry called `name`, at `relative` (a `/`-separated path
     /// below the tree root), passes the filter.
     pub fn matches(&self, name: &str, relative: &str) -> bool {
-        self.matches_lowered(
-            &name.to_lowercase(),
-            &relative.to_lowercase(),
-            &mut Vec::new(),
-        )
+        let mut buf = Vec::new();
+        match &self.kind {
+            FilterKind::Glob(patterns) => glob_any(
+                patterns,
+                &name.to_lowercase(),
+                &relative.to_lowercase(),
+                &mut buf,
+            ),
+            FilterKind::Fuzzy { pattern, on_path } => {
+                let text = if *on_path { relative } else { name };
+                pattern
+                    .score(Utf32Str::new(text, &mut buf), &mut new_matcher())
+                    .is_some()
+            }
+        }
     }
 
-    /// Like [`Filter::matches`] for text that is already lowercased. `scratch`
-    /// is a reusable buffer so scanning many entries does not allocate.
-    fn matches_lowered(&self, name: &str, relative: &str, scratch: &mut Vec<char>) -> bool {
-        self.patterns.iter().any(|pattern| {
-            let text = if pattern.on_path { relative } else { name };
-            match &pattern.needle {
-                Some(needle) => text.contains(needle.as_str()),
-                None => {
-                    scratch.clear();
-                    scratch.extend(text.chars());
-                    glob_match_chars(&pattern.chars, scratch)
-                }
+    /// The score of a scanned entry, `None` when it does not match. Globs all
+    /// score 0 (the tree order then decides). `buf` is a reusable buffer.
+    fn score(&self, entry: &ScanEntry, matcher: &mut Matcher, buf: &mut Vec<char>) -> Option<u32> {
+        match &self.kind {
+            FilterKind::Glob(patterns) => {
+                glob_any(patterns, &entry.name_lower, &entry.relative_lower, buf).then_some(0)
             }
-        })
+            FilterKind::Fuzzy { pattern, on_path } => {
+                let text = if *on_path {
+                    &entry.relative
+                } else {
+                    &entry.name
+                };
+                pattern.score(Utf32Str::new(text, buf), matcher)
+            }
+        }
     }
+
+    /// The character positions of `name` that the fuzzy query matched, for
+    /// highlighting; empty for globs and non-matches. `relative` is the
+    /// entry's path below the tree root.
+    pub fn match_indices(
+        &self,
+        name: &str,
+        relative: &str,
+        matcher: &mut Matcher,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let FilterKind::Fuzzy { pattern, on_path } = &self.kind else {
+            return;
+        };
+        let mut buf = Vec::new();
+        if *on_path {
+            if pattern
+                .indices(Utf32Str::new(relative, &mut buf), matcher, out)
+                .is_none()
+            {
+                out.clear();
+                return;
+            }
+            // Keep the part of the match that falls inside the name.
+            let offset = relative
+                .chars()
+                .count()
+                .saturating_sub(name.chars().count()) as u32;
+            out.retain(|&i| i >= offset);
+            for i in out.iter_mut() {
+                *i -= offset;
+            }
+        } else if pattern
+            .indices(Utf32Str::new(name, &mut buf), matcher, out)
+            .is_none()
+        {
+            out.clear();
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+/// Whether any glob alternative matches the (already lowercased) text.
+fn glob_any(patterns: &[Pattern], name: &str, relative: &str, scratch: &mut Vec<char>) -> bool {
+    patterns.iter().any(|pattern| {
+        let text = if pattern.on_path { relative } else { name };
+        scratch.clear();
+        scratch.extend(text.chars());
+        glob_match_chars(&pattern.chars, scratch)
+    })
 }
 
 /// One entry of the recursive listing a filter searches.
@@ -649,7 +897,9 @@ struct ScanEntry {
     name: String,
     /// Lowercased `name`, so matching never has to lowercase again.
     name_lower: String,
-    /// Lowercased `/`-separated path below the tree root.
+    /// `/`-separated path below the tree root.
+    relative: String,
+    /// Lowercased `relative`.
     relative_lower: String,
     /// Index of the parent directory's entry, `None` for the root's children.
     /// Parents always precede their children in the scan.
@@ -763,6 +1013,7 @@ fn run_scan(
         chunk.push(ScanEntry {
             name_lower: name.to_lowercase(),
             relative_lower: relative.to_lowercase(),
+            relative,
             path,
             name,
             parent,
@@ -807,8 +1058,26 @@ pub struct Tree {
     scan_truncated: bool,
     /// Whether the last filter result was cut at [`FILTER_RESULT_LIMIT`].
     results_capped: bool,
+    /// How many scanned entries the last filter result matched (before the cut).
+    filter_matches: usize,
     /// Whether to list a `...` row above the root.
     show_parent: bool,
+    /// Scores of the previous fuzzy query, so typing one more character only
+    /// re-scores what already matched.
+    fuzzy_cache: Option<FuzzyCache>,
+    matcher: Matcher,
+    /// The best-scoring entry (and the best file) of the active filter.
+    best_match: Option<PathBuf>,
+    best_file: Option<PathBuf>,
+}
+
+/// Matches of a fuzzy query over the first `scanned` scan entries.
+#[derive(Debug)]
+struct FuzzyCache {
+    raw: String,
+    /// (scan index, score)
+    scored: Vec<(u32, u32)>,
+    scanned: usize,
 }
 
 impl Tree {
@@ -825,7 +1094,12 @@ impl Tree {
             scan_rx: None,
             scan_truncated: false,
             results_capped: false,
+            filter_matches: 0,
             show_parent: false,
+            fuzzy_cache: None,
+            matcher: new_matcher(),
+            best_match: None,
+            best_file: None,
         };
         let root = tree.root.clone();
         tree.expand(&root, params)?;
@@ -897,13 +1171,60 @@ impl Tree {
         self.filter.is_some() && self.results_capped
     }
 
+    /// The entry that matches the filter best (the first in tree order for
+    /// globs). The explorer selects it, like a picker's top result.
+    pub fn best_match(&self) -> Option<&Path> {
+        self.best_match.as_deref().filter(|_| self.filter.is_some())
+    }
+
+    /// Like [`Tree::best_match`], restricted to files.
+    pub fn best_file(&self) -> Option<&Path> {
+        self.best_file.as_deref().filter(|_| self.filter.is_some())
+    }
+
+    /// While a filter is active: how many entries match it, out of how many were searched
+    /// (scanned so far, see [`Tree::scanning`]).
+    pub fn filter_counts(&self) -> Option<(usize, usize)> {
+        self.filter.as_ref()?;
+        Some((self.filter_matches, self.scan.len()))
+    }
+
     /// Whether the background scan feeding the filter is still running.
     pub fn scanning(&self) -> bool {
         self.filter.is_some() && self.scan_rx.is_some()
     }
 
+    /// Whether the listed folder `path` was found ignored (see [`Entry::is_ignored`]).
+    fn is_ignored_dir(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        [self.active_dirs(), &self.dirs]
+            .into_iter()
+            .filter_map(|dirs| dirs.get(parent))
+            .flat_map(|dir| dir.children.iter())
+            .find(|child| child.path == path)
+            .is_some_and(|child| child.is_ignored)
+    }
+
     fn load_children(&self, dir: &Path, params: TreeParams) -> io::Result<Vec<Child>> {
-        let mut children = Vec::new();
+        // What the ignore files hide: all of an ignored folder, else what a walk of the
+        // folder's own entries leaves out (nothing when it cannot be read).
+        let dir_ignored = params.mark_ignored && self.is_ignored_dir(dir);
+        let kept = if params.mark_ignored && !dir_ignored {
+            kept_names(dir, params.scan)
+        } else {
+            None
+        };
+        let ignored = |name: &str| {
+            dir_ignored
+                || (params.mark_ignored
+                    && (name == ".git"
+                        || kept
+                            .as_ref()
+                            .is_some_and(|kept| !kept.contains(std::ffi::OsStr::new(name)))))
+        };
+        let mut children: Vec<Child> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -930,14 +1251,24 @@ impl Tree {
                 _ => false,
             };
             let sort_key = name.to_lowercase();
-            let is_empty = is_dir && dir_is_empty(&path, params.show_hidden);
+            let is_ignored = ignored(&name);
             children.push(Child {
                 path,
                 name,
                 sort_key,
                 is_dir,
-                is_empty,
+                is_empty: false,
+                is_ignored,
             });
+        }
+
+        // Flagging empty folders lists each of them: skipped in directories
+        // with very many folders (`node_modules`), which then all show as
+        // regular folders.
+        if children.iter().filter(|child| child.is_dir).count() <= MAX_EMPTINESS_PROBES {
+            for child in children.iter_mut().filter(|child| child.is_dir) {
+                child.is_empty = dir_is_empty(&child.path, params.show_hidden);
+            }
         }
 
         if params.directories_first {
@@ -983,6 +1314,30 @@ impl Tree {
                 children,
             },
         );
+        // Subdirectories left expanded when `path` was collapsed show up
+        // expanded again; their listings were dropped on collapse.
+        let mut below: Vec<PathBuf> = self
+            .dirs
+            .iter()
+            .filter(|(dir, entry)| entry.expanded && *dir != path && dir.starts_with(path))
+            .map(|(dir, _)| dir.clone())
+            .collect();
+        below.sort_by_key(|dir| dir.components().count());
+        for dir in below {
+            if !is_shown(&self.dirs, &self.root, &dir) {
+                continue;
+            }
+            match self.load_children(&dir, params) {
+                Ok(children) => {
+                    if let Some(entry) = self.dirs.get_mut(&dir) {
+                        entry.children = children;
+                    }
+                }
+                Err(_) => {
+                    self.dirs.remove(&dir);
+                }
+            }
+        }
         self.rebuild_visible();
         Ok(())
     }
@@ -1005,6 +1360,19 @@ impl Tree {
         if let Some(dir) = self.active_dirs_mut().get_mut(path) {
             dir.expanded = false;
         }
+        // Expanding lists a directory anew, so the listings of a collapsed
+        // subtree are dropped. Only the expansion state of the directories
+        // below stays, to show them expanded again. (A filtered view keeps
+        // its listings: they are search results, not reloadable.)
+        if self.filter.is_none() && !self.is_root(path) {
+            self.dirs.retain(|dir, entry| {
+                if !dir.starts_with(path) {
+                    return true;
+                }
+                entry.children = Vec::new();
+                entry.expanded
+            });
+        }
         self.rebuild_visible();
     }
 
@@ -1024,10 +1392,12 @@ impl Tree {
     /// (returned as the error count).
     pub fn refresh(&mut self, params: TreeParams) -> usize {
         let mut errors = 0;
+        // Directories expanded inside collapsed ones are not shown: they are
+        // listed when shown again.
         let paths: Vec<PathBuf> = self
             .dirs
             .iter()
-            .filter(|(_, dir)| dir.expanded)
+            .filter(|(path, dir)| dir.expanded && is_shown(&self.dirs, &self.root, path))
             .map(|(path, _)| path.clone())
             .collect();
         for path in paths {
@@ -1088,6 +1458,10 @@ impl Tree {
         self.scan_rx = None;
         self.scan_truncated = false;
         self.results_capped = false;
+        self.filter_matches = 0;
+        self.fuzzy_cache = None;
+        self.best_match = None;
+        self.best_file = None;
     }
 
     /// Starts the background scan the filter searches, unless one already ran
@@ -1165,23 +1539,77 @@ impl Tree {
             return;
         };
         let scan = &self.scan;
+        let fuzzy = filter.is_fuzzy();
+        let mut buf = Vec::new();
+        let matcher = &mut self.matcher;
+
+        // Typing more of a fuzzy query can only remove matches (and new scan
+        // entries get scored fresh), so re-score just what matched before.
+        let cache = self
+            .fuzzy_cache
+            .take()
+            .filter(|cache| fuzzy && cache.scanned <= scan.len());
+        let (mut scored, start): (Vec<(u32, u32)>, usize) = match cache {
+            Some(cache) if cache.raw == filter.raw() => (cache.scored, cache.scanned),
+            Some(cache)
+                if !cache.raw.is_empty()
+                    && filter.raw().starts_with(&cache.raw)
+                    && !filter.raw().contains('!')
+                    // A `/` switches matching from the name to the relative path, so
+                    // the new matches are no longer a subset of the old ones.
+                    && cache.raw.contains('/') == filter.raw().contains('/') =>
+            {
+                let rescored = cache
+                    .scored
+                    .iter()
+                    .filter_map(|&(i, _)| {
+                        filter
+                            .score(&scan[i as usize], matcher, &mut buf)
+                            .map(|score| (i, score))
+                    })
+                    .collect();
+                (rescored, cache.scanned)
+            }
+            _ => (Vec::new(), 0),
+        };
+        for (i, entry) in scan.iter().enumerate().skip(start) {
+            if let Some(score) = filter.score(entry, matcher, &mut buf) {
+                scored.push((i as u32, score));
+            }
+        }
+        if fuzzy {
+            self.fuzzy_cache = Some(FuzzyCache {
+                raw: filter.raw().to_string(),
+                scored: scored.clone(),
+                scanned: scan.len(),
+            });
+        }
+
+        // Best matches first; ties by path, so the best match is the same on every system
+        // (the scan's order is the file system's, which differs between them). Only the top
+        // results are shown.
+        let by_rank = |a: &(u32, u32), b: &(u32, u32)| {
+            b.1.cmp(&a.1)
+                .then_with(|| scan[a.0 as usize].path.cmp(&scan[b.0 as usize].path))
+        };
+        self.filter_matches = scored.len();
+        let capped = scored.len() > FILTER_RESULT_LIMIT;
+        if capped {
+            scored.select_nth_unstable_by(FILTER_RESULT_LIMIT, by_rank);
+            scored.truncate(FILTER_RESULT_LIMIT);
+        }
+        scored.sort_unstable_by(by_rank);
+        self.best_match = scored.first().map(|&(i, _)| scan[i as usize].path.clone());
+        self.best_file = scored
+            .iter()
+            .find(|&&(i, _)| !scan[i as usize].is_dir)
+            .map(|&(i, _)| scan[i as usize].path.clone());
 
         let mut shown = vec![false; scan.len()];
-        let mut scratch = Vec::new();
-        let mut matched = 0usize;
-        let mut capped = false;
-        for (i, entry) in scan.iter().enumerate() {
-            if !filter.matches_lowered(&entry.name_lower, &entry.relative_lower, &mut scratch) {
-                continue;
-            }
-            if matched >= FILTER_RESULT_LIMIT {
-                capped = true;
-                break;
-            }
-            matched += 1;
+        for &(i, _) in &scored {
             // Mark the entry and every ancestor; stop at the first one that is
             // already marked since its own ancestors are then marked too.
-            let mut cur = Some(i);
+            let mut cur = Some(i as usize);
             while let Some(c) = cur {
                 if shown[c] {
                     break;
@@ -1205,6 +1633,8 @@ impl Tree {
                 sort_key: entry.name_lower.clone(),
                 is_dir: entry.is_dir,
                 is_empty: false,
+                // the filter's scan leaves out what the ignore files hide
+                is_ignored: false,
             });
         }
         // The root row exists even when nothing matched.
@@ -1321,6 +1751,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
             is_last: false,
             is_parent: true,
             is_empty: false,
+            is_ignored: false,
         });
     }
 
@@ -1333,6 +1764,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
         is_last: true,
         is_parent: false,
         is_empty: root_dir.children.is_empty(),
+        is_ignored: false,
     });
     if !root_dir.expanded {
         return visible;
@@ -1361,6 +1793,7 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
                         && dirs
                             .get(&child.path)
                             .map_or(child.is_empty, |d| d.children.is_empty()),
+                    is_ignored: child.is_ignored,
                 });
                 if child.is_dir {
                     if let Some(dir) = dirs.get(&child.path) {
@@ -1391,6 +1824,77 @@ fn build_visible(root: &Path, dirs: &HashMap<PathBuf, Dir>, with_parent: bool) -
     visible
 }
 
+/// The names of the entries of `dir` that the ignore files selected in `scan` keep (dotfiles
+/// included), as the filter's scan reads them; `None` when the folder cannot be walked.
+fn kept_names(
+    dir: &Path,
+    scan: ScanOptions,
+) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+    let mut walker = ignore::WalkBuilder::new(dir);
+    walker
+        .max_depth(Some(1))
+        .hidden(false)
+        .parents(scan.parents)
+        .ignore(scan.ignore)
+        .git_ignore(scan.git_ignore)
+        .git_global(scan.git_global)
+        .git_exclude(scan.git_exclude)
+        .follow_links(false)
+        .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
+        .add_custom_ignore_filename(".helix/ignore");
+    let mut kept = std::collections::HashSet::new();
+    for result in walker.build() {
+        let entry = result.ok()?;
+        if entry.depth() == 1 {
+            kept.insert(entry.file_name().to_os_string());
+        }
+    }
+    Some(kept)
+}
+
+/// Directories with more subdirectories than this don't flag the empty ones
+/// (see [`Tree::load_children`]).
+const MAX_EMPTINESS_PROBES: usize = 200;
+
+/// Whether every directory between the root and `path` is expanded, so that
+/// `path` shows up in the tree.
+fn is_shown(dirs: &HashMap<PathBuf, Dir>, root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(root))
+        .all(|ancestor| dirs.get(ancestor).is_some_and(|dir| dir.expanded))
+}
+
+/// Whether `path` is `ancestor` or inside it, also when one of them is reached
+/// through a symbolic link. Paths that don't exist (yet) are resolved as far as
+/// they exist; when nothing can be resolved the paths are compared as written.
+pub fn is_within(path: &Path, ancestor: &Path) -> bool {
+    if path.starts_with(ancestor) {
+        return true;
+    }
+    match (resolve_existing(path), ancestor.canonicalize()) {
+        (Some(path), Ok(ancestor)) => path.starts_with(ancestor),
+        _ => false,
+    }
+}
+
+/// Canonicalizes the longest existing prefix of `path` and appends the rest.
+fn resolve_existing(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return Some(
+                rest.iter()
+                    .rev()
+                    .fold(canonical, |path, name| path.join(name)),
+            );
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+}
+
 /// Whether `dir` has nothing a listing would show. Stops at the first entry,
 /// so it is cheap even for huge directories; an unreadable directory counts as
 /// non-empty.
@@ -1412,21 +1916,31 @@ fn root_display_name(path: &Path) -> String {
 /// Recursively copies `from` (file or directory) onto `to` (entries are
 /// replaced as they are copied). Used for paste.
 pub fn copy_recursively(from: &Path, to: &Path) -> io::Result<()> {
+    // Copying a directory into itself would never terminate. Links inside are
+    // copied as links, so checking the top is enough.
+    if fs::symlink_metadata(from)?.is_dir() && is_within(to, from) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot copy a directory into itself",
+        ));
+    }
+    copy_tree(from, to)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let file_type = fs::symlink_metadata(from)?.file_type();
 
     if file_type.is_dir() {
-        // Copying a directory into itself would never terminate.
-        if to.starts_with(from) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot copy a directory into itself",
-            ));
-        }
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            copy_recursively(&entry.path(), &to.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
+        return Ok(());
+    }
+    // FIFOs, sockets and devices are skipped: reading a FIFO waits for a writer, forever.
+    if !file_type.is_file() && !file_type.is_symlink() {
+        log::debug!("not copying {}: not a regular file", from.display());
         return Ok(());
     }
 
@@ -1468,6 +1982,26 @@ mod tests {
 
     fn names(tree: &Tree) -> Vec<String> {
         tree.visible().iter().map(|e| e.name.clone()).collect()
+    }
+
+    #[test]
+    fn outermost_drops_what_is_inside_another_path() {
+        let paths = [
+            "/r/b.txt",
+            "/r/a/x.txt",
+            "/r/a",
+            "/r/ab",
+            "/r/a/y/z",
+            "/r/b.txt",
+        ]
+        .map(PathBuf::from);
+        let kept: Vec<PathBuf> = outermost(paths);
+        assert_eq!(
+            kept,
+            ["/r/a", "/r/ab", "/r/b.txt"].map(PathBuf::from).to_vec(),
+            "a folder keeps its entries, a name that only starts like it doesn't"
+        );
+        assert_eq!(outermost(Vec::<PathBuf>::new()), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1905,41 +2439,184 @@ mod tests {
         assert!(!tree.filter_capped());
     }
 
+    /// The counts the explorer shows: entries matching the filter (all of them, even past the
+    /// shown results' cap) out of the entries searched; none without a filter.
     #[test]
-    fn plain_and_path_queries_match_case_insensitively() {
-        let filter = Filter::new("SRC/main").unwrap();
-        assert!(filter.matches("main.rs", "src/main.rs"));
-        assert!(!filter.matches("main.rs", "lib/main.rs"));
-        let filter = Filter::new("Main").unwrap();
-        assert!(filter.matches("main.rs", "src/main.rs"));
-        assert!(!filter.matches("lib.rs", "src/lib.rs"));
+    fn filter_counts_matches_out_of_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        for name in ["src/main.rs", "src/lib.rs", "notes.txt"] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let p = params(false, true);
+        let mut tree = Tree::new(tmp.path().to_path_buf(), p).unwrap();
+        assert_eq!(tree.filter_counts(), None);
+
+        tree.set_filter("*.rs", p);
+        tree.wait_for_scan(p);
+        // `src`, its two files and `notes.txt` were searched.
+        assert_eq!(tree.filter_counts(), Some((2, 4)));
+
+        tree.set_filter("zzz", p);
+        tree.wait_for_scan(p);
+        assert_eq!(tree.filter_counts(), Some((0, 4)));
+
+        tree.set_filter("", p);
+        assert_eq!(tree.filter_counts(), None);
+
+        // Past the cap of shown results, all matches are counted.
+        let many = tempfile::tempdir().unwrap();
+        for i in 0..FILTER_RESULT_LIMIT + 50 {
+            std::fs::write(many.path().join(format!("file{i}.txt")), "").unwrap();
+        }
+        let mut tree = Tree::new(many.path().to_path_buf(), p).unwrap();
+        tree.set_filter("file", p);
+        tree.wait_for_scan(p);
+        assert!(tree.filter_capped());
+        assert_eq!(
+            tree.filter_counts(),
+            Some((FILTER_RESULT_LIMIT + 50, FILTER_RESULT_LIMIT + 50))
+        );
     }
 
     #[test]
-    fn floating_frame_uses_geometry_config_or_center() {
-        let area = Rect::new(0, 0, 100, 40);
-        let mut config = ExplorerConfig::default();
+    fn plain_queries_are_fuzzy_with_smart_case() {
+        let filter = Filter::new("mnrs").unwrap();
+        assert!(filter.is_fuzzy());
+        assert!(filter.matches("main.rs", "src/main.rs"));
+        assert!(!filter.matches("lib.rs", "src/lib.rs"));
+        // Lowercase queries ignore case, an uppercase letter turns it on.
+        assert!(Filter::new("main").unwrap().matches("Main.rs", "Main.rs"));
+        assert!(!Filter::new("Main").unwrap().matches("main.rs", "main.rs"));
+        // Space separated terms must all match.
+        let filter = Filter::new("mn rs").unwrap();
+        assert!(filter.matches("main.rs", "main.rs"));
+        assert!(!filter.matches("main.py", "main.py"));
+        // A query with a slash is matched against the relative path.
+        let filter = Filter::new("src/main").unwrap();
+        assert!(filter.matches("main.rs", "src/main.rs"));
+        assert!(!filter.matches("main.rs", "lib/main.rs"));
+    }
+
+    #[test]
+    fn wildcard_queries_stay_globs() {
+        let filter = Filter::new("*.rs").unwrap();
+        assert!(!filter.is_fuzzy());
+        assert!(filter.matches("main.rs", "src/main.rs"));
+        assert!(!filter.matches("main.rs.bak", "main.rs.bak"));
+    }
+
+    #[test]
+    fn fuzzy_match_indices_point_at_the_name() {
+        let mut matcher = new_matcher();
+        let mut out = Vec::new();
+        let filter = Filter::new("mnrs").unwrap();
+        filter.match_indices("main.rs", "src/main.rs", &mut matcher, &mut out);
+        assert_eq!(out, vec![0, 3, 5, 6]);
+        // Path queries only report the part inside the name.
+        let filter = Filter::new("src/main").unwrap();
+        filter.match_indices("main.rs", "src/main.rs", &mut matcher, &mut out);
+        assert_eq!(out, vec![0, 1, 2, 3]);
+        // Globs highlight nothing.
+        let filter = Filter::new("*.rs").unwrap();
+        filter.match_indices("main.rs", "src/main.rs", &mut matcher, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn fuzzy_filter_ranks_and_selects_the_best_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/m_a_i_n.txt"), "").unwrap();
+        fs::write(root.join("main.rs"), "").unwrap();
+        fs::write(root.join("other.rs"), "").unwrap();
+        let p = params(false, true);
+        let mut tree = Tree::new(root.to_path_buf(), p).unwrap();
+        tree.set_filter("main", p);
+        tree.wait_for_scan(p);
+        let names: Vec<_> = tree.visible().iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"main.rs"));
+        assert!(names.contains(&"m_a_i_n.txt"));
+        assert!(!names.contains(&"other.rs"));
+        assert_eq!(tree.best_file(), Some(root.join("main.rs").as_path()));
+
+        // Typing more narrows the earlier result set.
+        tree.set_filter("main.r", p);
+        tree.wait_for_scan(p);
+        let names: Vec<_> = tree.visible().iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"main.rs"));
+        assert!(!names.contains(&"m_a_i_n.txt"));
+
+        tree.set_filter("", p);
+        assert!(tree.best_match().is_none());
+    }
+
+    #[test]
+    fn equally_good_matches_pick_the_first_path_whatever_the_scan_order() {
+        // Created last to first: the file system may list them in any order (Linux and
+        // macOS differ), the best match is the same.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["d.txt", "c.txt", "b.txt", "a.txt"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        let p = params(false, true);
+        let mut tree = Tree::new(root.clone(), p).unwrap();
+        tree.set_filter("txt", p);
+        tree.wait_for_scan(p);
+        assert_eq!(tree.best_match(), Some(root.join("a.txt").as_path()));
+        assert_eq!(tree.best_file(), Some(root.join("a.txt").as_path()));
+    }
+
+    #[test]
+    fn floating_frame_is_sized_and_centered_like_the_pickers() {
+        let area = Rect::new(5, 2, 100, 40);
+        let config = ExplorerConfig::default();
         let mut state = ExplorerState::default();
-        // Centered by default.
+        // By default it follows the screen: 90% each way, centered, like a picker.
+        let picker = Rect::new(5 + 5, 2 + 2, 90, 36);
+        assert_eq!(state.floating_frame(&config, area, (90, 90)), picker);
+        let small = Rect::new(0, 0, 50, 20);
         assert_eq!(
-            state.floating_frame(&config, area),
-            Rect::new(30, 10, 40, 20)
+            state.floating_frame(&config, small, (90, 90)),
+            Rect::new(2, 1, 45, 18)
         );
-        // Config position.
-        config.floating_x = Some(5);
-        config.floating_y = Some(2);
-        assert_eq!(state.floating_frame(&config, area), Rect::new(5, 2, 40, 20));
-        // Mouse set geometry wins, and always fits inside the area.
+        // The share of a list without a preview: narrower than it is high.
+        assert_eq!(
+            state.floating_frame(&config, area, (75, 90)),
+            Rect::new(5 + 12, 2 + 2, 75, 36)
+        );
+        // `fullscreen-overlay` pickers: the whole area.
+        assert_eq!(state.floating_frame(&config, area, (100, 100)), area);
+        // A configured size is used as is, centered, at most the picker's size.
+        let mut sized = config.clone();
+        sized.floating_width = Some(40);
+        sized.floating_height = Some(20);
+        let centered = Rect::new(5 + 30, 2 + 10, 40, 20);
+        assert_eq!(state.floating_frame(&sized, area, (90, 90)), centered);
+        sized.floating_width = Some(500);
+        sized.floating_height = Some(500);
+        assert_eq!(state.floating_frame(&sized, area, (90, 90)), picker);
+        // `floating-x` / `floating-y` no longer move it.
+        let mut positioned = config.clone();
+        positioned.floating_x = Some(0);
+        positioned.floating_y = Some(0);
+        assert_eq!(state.floating_frame(&positioned, area, (90, 90)), picker);
+        // A mouse move or resize while open takes over, kept inside the area.
         state.floating_geometry = Some(FloatGeometry {
-            x: 90,
+            x: 80,
             y: 30,
             width: 50,
             height: 12,
         });
         assert_eq!(
-            state.floating_frame(&config, area),
-            Rect::new(50, 28, 50, 12)
+            state.floating_frame(&config, area, (90, 90)),
+            Rect::new(5 + 50, 2 + 28, 50, 12)
         );
+        // Closing forgets it: the next window follows the screen again.
+        state.hide();
+        assert_eq!(state.floating_frame(&config, area, (90, 90)), picker);
     }
 
     #[test]
@@ -2026,6 +2703,103 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn copy_refuses_to_copy_a_directory_into_itself_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+        assert!(is_within(&link.join("copy"), &dir));
+        assert!(is_within(&dir.join("copy/deeper"), &link));
+        assert!(!is_within(&tmp.path().join("other"), &dir));
+        let err = copy_recursively(&dir, &link.join("copy")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dir.join("copy").exists());
+        // Copying next to it still works.
+        copy_recursively(&link, &tmp.path().join("copy")).unwrap();
+        assert!(tmp.path().join("copy/a.txt").exists());
+    }
+
+    #[test]
+    fn brace_expansion_is_capped() {
+        assert_eq!(expand_braces("*.{rs,toml}"), vec!["*.rs", "*.toml"]);
+        assert_eq!(
+            expand_braces("{a,b}{c,d}x"),
+            vec!["acx", "adx", "bcx", "bdx"]
+        );
+        assert_eq!(expand_braces("a{b"), vec!["a{b"]);
+        let huge = "{a,b,c,d}".repeat(10);
+        let expanded = expand_braces(&huge);
+        assert!(expanded.len() <= MAX_BRACE_EXPANSIONS);
+        // 4^4 = 256 patterns, the rest stays literal.
+        assert_eq!(expanded.len(), 256);
+        assert!(expanded[0].starts_with("aaaa{a,b,c,d}"));
+        assert!(Filter::new(&format!("*{huge}")).is_some());
+    }
+
+    #[test]
+    fn emptiness_is_not_probed_in_folders_with_many_folders() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("few")).unwrap();
+        std::fs::create_dir(root.join("few/empty")).unwrap();
+        std::fs::create_dir(root.join("many")).unwrap();
+        for i in 0..=MAX_EMPTINESS_PROBES {
+            std::fs::create_dir(root.join(format!("many/{i}"))).unwrap();
+        }
+        let p = params(false, true);
+        let mut tree = Tree::new(root.to_path_buf(), p).unwrap();
+        tree.expand_at(&root.join("few"), p).unwrap();
+        tree.expand_at(&root.join("many"), p).unwrap();
+        let empty = |name: &str| {
+            tree.visible()
+                .iter()
+                .find(|e| e.path == root.join(name))
+                .unwrap()
+                .is_empty
+        };
+        assert!(empty("few/empty"));
+        assert!(!empty("many/0"));
+    }
+
+    #[test]
+    fn collapsing_drops_listings_and_expanding_restores_the_subtree() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/f.txt"), "").unwrap();
+        let p = params(false, true);
+        let mut tree = Tree::new(root.to_path_buf(), p).unwrap();
+        for dir in ["a", "a/b", "a/b/c"] {
+            tree.expand_at(&root.join(dir), p).unwrap();
+        }
+        let before = names(&tree);
+        tree.collapse(&root.join("a/b/c"));
+        tree.collapse(&root.join("a"));
+        assert!(tree.dirs.values().all(|dir| dir.expanded));
+        assert!(tree.dirs[&root.join("a/b")].children.is_empty());
+        assert!(!tree.dirs.contains_key(&root.join("a/b/c")));
+        // Hidden expanded directories are not listed on refresh.
+        std::fs::write(root.join("a/b/new.txt"), "").unwrap();
+        tree.refresh(p);
+        assert!(tree.dirs[&root.join("a/b")].children.is_empty());
+
+        tree.expand_at(&root.join("a"), p).unwrap();
+        let mut after = before.clone();
+        after.retain(|name| name != "f.txt");
+        after.push("new.txt".into());
+        let mut got = names(&tree);
+        got.sort();
+        after.sort();
+        assert_eq!(got, after);
+        assert!(tree.is_expanded(&root.join("a/b")));
+        assert!(!tree.is_expanded(&root.join("a/b/c")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn copy_keeps_symlinks_as_links_instead_of_following_them() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
@@ -2041,6 +2815,91 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// A FIFO in a copied folder is skipped: opening it to read would wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn copy_skips_fifos_instead_of_blocking() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            return; // no mkfifo here
+        }
+
+        let dest = tmp.path().join("dest");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (from, to) = (src.clone(), dest.clone());
+        std::thread::spawn(move || tx.send(copy_recursively(&from, &to).map_err(|e| e.kind())));
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("copying a folder with a FIFO hangs");
+        assert_eq!(result, Ok(()));
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "a");
+        assert!(std::fs::symlink_metadata(dest.join("pipe")).is_err());
+    }
+
+    #[test]
+    fn entries_the_ignore_files_hide_are_flagged() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join(".ignore"), "target/\n*.log\n").unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/app"), "").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
+        std::fs::write(root.join("src/trace.log"), "").unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        std::fs::write(root.join("a.log"), "").unwrap();
+
+        let ignored = |tree: &Tree| -> Vec<(String, bool)> {
+            tree.visible()
+                .iter()
+                .skip(1)
+                .map(|e| (e.name.clone(), e.is_ignored))
+                .collect()
+        };
+        let p = TreeParams {
+            mark_ignored: true,
+            ..params(true, true)
+        };
+        let mut tree = Tree::new(root.clone(), p).unwrap();
+        tree.expand_at(&root.join("target"), p).unwrap();
+        tree.expand_at(&root.join("target/debug"), p).unwrap();
+        tree.expand_at(&root.join("src"), p).unwrap();
+        let got = ignored(&tree);
+        assert_eq!(
+            got,
+            vec![
+                (".git".into(), true),
+                ("src".into(), false),
+                ("main.rs".into(), false),
+                ("trace.log".into(), true),
+                ("target".into(), true),
+                // inside an ignored folder: ignored too
+                ("debug".into(), true),
+                ("app".into(), true),
+                (".ignore".into(), false),
+                ("a.log".into(), true),
+                ("a.txt".into(), false),
+            ],
+            "{got:?}"
+        );
+        // Not looked for: nothing flagged.
+        let off = params(true, true);
+        tree.refresh(off);
+        assert!(
+            ignored(&tree).iter().all(|(_, flagged)| !flagged),
+            "{:?}",
+            ignored(&tree)
+        );
     }
 
     #[test]
@@ -2097,11 +2956,11 @@ mod tests {
 
     #[test]
     fn floating_is_independent_of_the_pinned_side() {
-        let config = ExplorerConfig::default();
-        let mut state = ExplorerState {
-            side: Some(ExplorerSide::Right),
-            ..ExplorerState::default()
+        let config = ExplorerConfig {
+            side: ExplorerSide::Right,
+            ..ExplorerConfig::default()
         };
+        let mut state = ExplorerState::default();
         assert_eq!(state.side(&config), ExplorerSide::Right);
 
         state.visible = true;
@@ -2113,5 +2972,18 @@ mod tests {
         state.hide();
         assert!(!state.visible && !state.focused && !state.floating);
         assert_eq!(state.side(&config), ExplorerSide::Right);
+    }
+
+    /// `close-on-open` is off by default; `auto-close` and nvim-tree's `quit-on-open` name it
+    /// too.
+    #[test]
+    fn close_on_open_parses_under_its_names() {
+        let default: bool = ExplorerConfig::default().close_on_open;
+        assert!(!default);
+        for name in ["close-on-open", "auto-close", "quit-on-open"] {
+            let config: ExplorerConfig = toml::from_str(&format!("{name} = true")).unwrap();
+            assert!(config.close_on_open, "{name}");
+        }
+        assert!(toml::from_str::<ExplorerConfig>("close-on-opened = true").is_err());
     }
 }

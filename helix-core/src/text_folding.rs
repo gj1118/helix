@@ -75,6 +75,7 @@
 
 use std::cell::Cell;
 use std::cmp::{max, min, Ordering};
+use std::collections::HashSet;
 use std::fmt;
 use std::iter::once;
 use std::ops;
@@ -100,13 +101,102 @@ pub(crate) mod test_utils;
 #[cfg(test)]
 mod test;
 
+/// The blocks of `text` by indentation: `(header, last)` line pairs, where the lines after
+/// `header` up to `last` are all more indented than it (blank lines in between belong to the
+/// block; blank lines after its last line don't). Nested blocks are listed too, in order of
+/// their header.
+pub fn indent_blocks(text: RopeSlice, tab_width: usize) -> Vec<(usize, usize)> {
+    let indent = |line: usize| -> Option<usize> {
+        let mut width = 0;
+        for ch in text.line(line).chars() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += tab_width.max(1) - width % tab_width.max(1),
+                '\n' | '\r' => return None,
+                c if c.is_whitespace() => width += 1,
+                _ => return Some(width),
+            }
+        }
+        None
+    };
+    let mut blocks = Vec::new();
+    // the headers still open: (line, indent)
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut last_non_blank = None;
+    for line in 0..text.len_lines() {
+        let Some(width) = indent(line) else {
+            continue;
+        };
+        while let Some(&(header, header_width)) = stack.last() {
+            if header_width < width {
+                break;
+            }
+            stack.pop();
+            if let Some(last) = last_non_blank.filter(|last| *last > header) {
+                blocks.push((header, last));
+            }
+        }
+        stack.push((line, width));
+        last_non_blank = Some(line);
+    }
+    while let Some((header, _)) = stack.pop() {
+        if let Some(last) = last_non_blank.filter(|last| *last > header) {
+            blocks.push((header, last));
+        }
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+/// The innermost of `blocks` (`(header, last)` line pairs) that `line` is in, its header
+/// line included.
+pub fn innermost_block(blocks: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
+    blocks
+        .iter()
+        .filter(|(header, last)| *header <= line && line <= *last)
+        .max_by_key(|(header, _)| *header)
+        .copied()
+}
+
+/// The fold points that hide lines `header + 1 ..= last`, `header` staying visible as the
+/// fold's first line. `None` when there is nothing after the header to hide.
+pub fn line_fold_points(
+    text: RopeSlice,
+    object: FoldObject,
+    header: usize,
+    last: usize,
+) -> Option<(StartFoldPoint, EndFoldPoint)> {
+    if last <= header || last >= text.len_lines() {
+        return None;
+    }
+    let first_hidden = header + 1;
+    let start = text.line_to_char(first_hidden)
+        + text
+            .line(first_hidden)
+            .first_non_whitespace_char()
+            .unwrap_or(0);
+    let end = match text.line(last).last_non_whitespace_char() {
+        Some(char) => text.line_to_char(last) + char,
+        None => {
+            let line_end = text.line_to_char(last) + text.line(last).len_chars();
+            line_end.saturating_sub(1).max(start)
+        }
+    };
+    let header_char = text.line_to_char(header);
+    Some(Fold::new_points(text, object, header_char, &(start..=end)))
+}
+
 /// A kind of fold.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FoldObject {
     /// Indicates an arbitrary folded text
     Selection,
     /// Indicates a folded text of text object (class, function, etc.)
     TextObject(&'static str),
+    /// A block of lines more indented than the line before it.
+    Indent,
+    /// A folding range of a language server.
+    Region,
 }
 
 impl fmt::Display for FoldObject {
@@ -114,6 +204,8 @@ impl fmt::Display for FoldObject {
         match self {
             Self::Selection => write!(f, "something"),
             Self::TextObject(textobject) => write!(f, "{textobject}"),
+            Self::Indent => write!(f, "block"),
+            Self::Region => write!(f, "region"),
         }
     }
 }
@@ -234,7 +326,11 @@ impl EndFoldPoint {
             .flat_map(|g| g.chars())
             .any(|c| !c.is_whitespace());
 
-        text.char_to_line(self.target) - truncate as usize
+        // A target ending on line 0 with text after it leaves no block line; 0 makes
+        // the block empty (start > end), so `normalize` drops the fold instead of the
+        // subtraction underflowing.
+        text.char_to_line(self.target)
+            .saturating_sub(truncate as usize)
     }
 
     /// Sets `byte`, `char`, `line` fields.
@@ -344,7 +440,21 @@ impl FoldContainer {
     pub fn add(&mut self, text: RopeSlice, points: Vec<(StartFoldPoint, EndFoldPoint)>) {
         self.reserve(points.len());
 
-        for (mut sfp, mut efp) in points.into_iter() {
+        // Folds are identified by their target and object: a fold that is already
+        // present (or given twice) is skipped, since the sorting relies on uniqueness.
+        let mut known: HashSet<_> = self
+            .start_points
+            .iter()
+            .map(|sfp| {
+                let efp = &self.end_points[sfp.link];
+                (sfp.target, efp.target, sfp.object.clone())
+            })
+            .collect();
+        let points = points
+            .into_iter()
+            .filter(|(sfp, efp)| known.insert((sfp.target, efp.target, sfp.object.clone())));
+
+        for (mut sfp, mut efp) in points {
             sfp.link = self.len();
             efp.link = self.len();
             self.start_points.push(sfp);
@@ -454,6 +564,10 @@ impl FoldContainer {
             .flatten()
             .collect();
 
+        // Nothing under the selection: leave the folds (and their order) alone.
+        if removables.is_empty() {
+            return;
+        }
         removables.sort();
         removables.dedup();
 
@@ -626,7 +740,7 @@ impl FoldContainer {
                     .take(i)
                     .rev()
                     .map(|sfp| sfp.fold(self))
-                    .take_while(|&prev_fold| prev_fold.end.line == init - 1)
+                    .take_while(|&prev_fold| Some(prev_fold.end.line) == init.checked_sub(1))
                     .find_map(|prev_fold| {
                         (!removables.contains(&prev_fold.start_idx())).then_some(init + 1)
                     })
@@ -641,14 +755,13 @@ impl FoldContainer {
                 .skip(i + 1)
                 .map(|next_sfp| next_sfp.fold(self))
                 .take_while(|&next_fold| overlap(&range(fold), &range(next_fold)))
-                .find_map(|next_fold| {
+                .any(|next_fold| {
+                    // Overlapping without one containing the other: the folds would not
+                    // nest, which the rest of folding relies on.
                     let fold_range = &range(fold);
-                    let next_fold_range = &range(fold);
-
-                    (!span(fold_range, next_fold_range) && !span(next_fold_range, fold_range))
-                        .then(|| text.char_to_line(next_fold.header()) - 1)
+                    let next_fold_range = &range(next_fold);
+                    !span(fold_range, next_fold_range) && !span(next_fold_range, fold_range)
                 })
-                .is_some()
             {
                 removables.push(i);
                 continue;
@@ -782,6 +895,20 @@ impl<'a> FoldAnnotations<'a> {
         self.current_index.set(new_index as isize);
     }
 
+    /// The char where the next fold starts (`usize::MAX`: none), without consuming it.
+    pub fn next_start(&self) -> usize {
+        let Some(container) = self.container() else {
+            return usize::MAX;
+        };
+        let Ok(current_index) = usize::try_from(self.current_index.get()) else {
+            return usize::MAX;
+        };
+        container
+            .start_points
+            .get(current_index)
+            .map_or(usize::MAX, |sfp| sfp.fold(container).start.char)
+    }
+
     /// Returns the next fold if `idx` is equal to `get_idx(fold)`.
     pub fn consume_next(
         &self,
@@ -876,5 +1003,58 @@ impl<'a> FoldAnnotations<'a> {
             .filter(|fold| fold.is_superest())
             .map(|fold| fold.end.line - fold.start.line + 1)
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod indent_test {
+    use super::*;
+    use crate::Rope;
+
+    #[test]
+    fn blocks_follow_the_indentation_and_nest() {
+        let text = Rope::from(
+            "fn a():\n    one\n\n    if x:\n        two\n    three\n\nfn b():\n\tfour\nend\n",
+        );
+        let blocks: Vec<(usize, usize)> = indent_blocks(text.slice(..), 4);
+        // `fn a()` holds lines 1-5 (the blank line 2 inside), `if x` holds line 4,
+        // `fn b()` holds the tab-indented line 8; the blank line 6 belongs to none
+        assert_eq!(blocks, vec![(0, 5), (3, 4), (7, 8)]);
+
+        assert_eq!(innermost_block(&blocks, 4), Some((3, 4)));
+        assert_eq!(
+            innermost_block(&blocks, 3),
+            Some((3, 4)),
+            "a header heads its block"
+        );
+        assert_eq!(innermost_block(&blocks, 5), Some((0, 5)));
+        assert_eq!(innermost_block(&blocks, 9), None);
+    }
+
+    #[test]
+    fn a_flat_text_has_no_blocks() {
+        let text = Rope::from("a\nb\n\nc\n");
+        assert_eq!(
+            indent_blocks(text.slice(..), 4),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            indent_blocks(Rope::from("").slice(..), 4),
+            Vec::<(usize, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn fold_points_hide_the_lines_after_the_header() {
+        let text = Rope::from("head\n  body one\n  body two\ntail\n");
+        let slice = text.slice(..);
+        let (start, end) = line_fold_points(slice, FoldObject::Indent, 0, 2).unwrap();
+        assert_eq!(start.object, FoldObject::Indent);
+        assert_eq!(start.header, 0_usize);
+        // from the first non-blank char of line 1 to the last one of line 2
+        assert_eq!(start.target, text.line_to_char(1) + 2);
+        assert_eq!(end.target, text.line_to_char(2) + 9);
+        assert!(line_fold_points(slice, FoldObject::Indent, 2, 2).is_none());
+        assert!(line_fold_points(slice, FoldObject::Region, 0, 99).is_none());
     }
 }

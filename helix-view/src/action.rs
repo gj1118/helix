@@ -2,7 +2,7 @@ use std::{borrow::Cow, fmt};
 
 use helix_lsp::{lsp, LanguageServerId};
 
-use crate::Editor;
+use crate::{DocumentId, Editor};
 
 /// A titled action against the editor, shown in the code action menu.
 ///
@@ -47,7 +47,12 @@ impl Action {
     }
 
     /// Builds an `Action` from an LSP code action or command.
-    pub fn lsp(server_id: LanguageServerId, action: lsp::CodeActionOrCommand) -> Self {
+    pub fn lsp(
+        server_id: LanguageServerId,
+        action: lsp::CodeActionOrCommand,
+        doc_id: DocumentId,
+        version: i32,
+    ) -> Self {
         let title = match &action {
             lsp::CodeActionOrCommand::CodeAction(action) => action.title.clone(),
             lsp::CodeActionOrCommand::Command(command) => command.title.clone(),
@@ -55,6 +60,10 @@ impl Action {
         let priority = lsp_code_action_priority(&action);
 
         Self::new(title, priority, move |editor| {
+            if editor.document(doc_id).map(|doc| doc.version()) != Some(version) {
+                editor.set_error("Document changed since code actions were requested");
+                return;
+            }
             let Some(language_server) = editor.language_server_by_id(server_id) else {
                 editor.set_error("Language Server disappeared");
                 return;
@@ -69,15 +78,28 @@ impl Action {
                     log::debug!("code action: {:?}", code_action);
                     // We support lsp "codeAction/resolve" for `edit` and `command` fields.
                     let resolved;
-                    let code_action = if code_action.edit.is_none() || code_action.command.is_none()
-                    {
-                        resolved = language_server
-                            .resolve_code_action(code_action)
-                            .and_then(|future| helix_lsp::block_on(future).ok());
-                        resolved.as_ref().unwrap_or(code_action)
-                    } else {
-                        code_action
-                    };
+                    let code_action =
+                        if code_action.edit.is_none() || code_action.command.is_none() {
+                            // The action is applied right away, with what the resolve adds, so the
+                            // editor waits for it; but not for the whole request timeout of the
+                            // server (20 seconds by default): without an answer by then the action
+                            // is applied as it is.
+                            resolved = language_server.resolve_code_action(code_action).and_then(
+                                |future| {
+                                    let resolve = tokio::time::timeout(RESOLVE_TIMEOUT, future);
+                                    match helix_lsp::block_on(resolve) {
+                                        Ok(resolved) => resolved.ok(),
+                                        Err(_) => {
+                                            log::warn!("codeAction/resolve timed out");
+                                            None
+                                        }
+                                    }
+                                },
+                            );
+                            resolved.as_ref().unwrap_or(code_action)
+                        } else {
+                            code_action
+                        };
 
                     if let Some(ref workspace_edit) = code_action.edit {
                         let _ = editor.apply_workspace_edit(offset_encoding, workspace_edit);
@@ -93,6 +115,9 @@ impl Action {
         })
     }
 }
+
+/// How long applying a code action waits for `codeAction/resolve`.
+const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Computes the sort priority for an LSP code action; higher is shown first.
 ///

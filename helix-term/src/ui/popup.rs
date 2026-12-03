@@ -2,11 +2,9 @@ use crate::{
     commands::Open,
     compositor::{Callback, Component, Context, Event, EventResult},
     ctrl, key,
+    ui::gradient_border::PanelBorder,
 };
-use tui::{
-    buffer::Buffer as Surface,
-    widgets::{Block, BorderType, Widget},
-};
+use tui::buffer::Buffer as Surface;
 
 use helix_core::Position;
 use helix_view::{
@@ -18,6 +16,33 @@ use helix_view::{
 const MIN_HEIGHT: u16 = 6;
 const MAX_HEIGHT: u16 = 26;
 const MAX_WIDTH: u16 = 120;
+/// The narrowest view a popup at its cursor is kept within: in a narrower one it may spread
+/// over the views beside it, to stay readable.
+const MIN_VIEW_WIDTH: u16 = 40;
+/// A popup is given this many columns at least, whatever share of its view it may take.
+const MIN_POPUP_WIDTH: u16 = 40;
+
+/// The columns a popup at screen column `x` (at the cursor) stays within: those of the focused
+/// view when `x` is in it, so that in a split it doesn't cover the views beside it; the whole
+/// screen when the view is too narrow to read a popup in.
+pub fn view_columns(editor: &Editor, x: u16, screen_width: u16) -> (u16, u16) {
+    editor
+        .tree
+        .try_get(editor.tree.focus)
+        .map(|view| view.area)
+        .filter(|area| area.width >= MIN_VIEW_WIDTH && (area.left()..area.right()).contains(&x))
+        .map_or((0, screen_width), |area| {
+            (area.left(), area.right().min(screen_width))
+        })
+}
+
+/// The widest a popup of text is in `columns`: a share of them (`popup-max-width-percent`), its
+/// text wrapping to it, and `MIN_POPUP_WIDTH` columns at least.
+pub fn text_width(editor: &Editor, columns: u16) -> u16 {
+    let percent = u32::from(editor.config().popup_max_width_percent.clamp(10, 100));
+    let share = u32::from(columns) * percent / 100;
+    (share as u16).max(MIN_POPUP_WIDTH)
+}
 
 struct RenderInfo {
     area: Rect,
@@ -39,6 +64,14 @@ pub struct Popup<T: Component> {
     ignore_escape_key: bool,
     id: &'static str,
     has_scrollbar: bool,
+    /// Always draw a border, regardless of `popup-border`, following
+    /// `gradient-borders` when it is enabled.
+    panel_border: bool,
+    border: PanelBorder,
+    /// The anchor stays where it was put instead of following the cursor (`fixed_position`).
+    fixed: bool,
+    /// The most columns and rows of the contents (`max_size`), under the usual limits.
+    max_size: (Option<u16>, Option<u16>),
 }
 
 impl<T: Component> Popup<T> {
@@ -53,7 +86,33 @@ impl<T: Component> Popup<T> {
             ignore_escape_key: false,
             id,
             has_scrollbar: true,
+            panel_border: false,
+            border: PanelBorder::default(),
+            fixed: false,
+            max_size: (None, None),
         }
+    }
+
+    /// Anchors the popup at `pos` (drawn below it, or above when there is no room), wherever
+    /// the cursor is.
+    pub fn fixed_position(mut self, pos: Position) -> Self {
+        self.position = Some(pos);
+        self.fixed = true;
+        self
+    }
+
+    /// Limits the size of the contents (columns, rows) further.
+    pub fn max_size(mut self, width: Option<u16>, height: Option<u16>) -> Self {
+        self.max_size = (width, height);
+        self
+    }
+
+    /// Always draws a border around the popup (independent of the
+    /// `popup-border` setting). The border is a gradient when
+    /// `[editor.gradient-borders]` is enabled.
+    pub fn panel_border(mut self, enable: bool) -> Self {
+        self.panel_border = enable;
+        self
     }
 
     /// Set the anchor position next to which the popup should be drawn.
@@ -125,7 +184,9 @@ impl<T: Component> Popup<T> {
 
     fn render_info(&mut self, viewport: Rect, editor: &Editor) -> RenderInfo {
         let mut position = editor.cursor().0.unwrap_or_default();
-        if let Some(old_position) = self
+        if let Some(fixed) = self.position.filter(|_| self.fixed) {
+            position = fixed;
+        } else if let Some(old_position) = self
             .position
             .filter(|old_position| old_position.row == position.row)
         {
@@ -139,7 +200,9 @@ impl<T: Component> Popup<T> {
             .type_name()
             .starts_with("helix_term::ui::menu::Menu");
 
-        let mut render_borders = if is_menu {
+        let mut render_borders = if self.panel_border {
+            true
+        } else if is_menu {
             editor.menu_border()
         } else {
             editor.popup_border()
@@ -171,7 +234,25 @@ impl<T: Component> Popup<T> {
             Open::Below => viewport.height.saturating_sub(1 + rel_y),
         };
         max_height = max_height.min(MAX_HEIGHT);
-        let mut max_width = viewport.width.saturating_sub(2).min(MAX_WIDTH);
+        // A popup at the cursor stays within the columns of the cursor's view (`view_columns`);
+        // a popup anchored elsewhere has the whole screen.
+        let (left, right) = if self.fixed {
+            (0, viewport.width)
+        } else {
+            view_columns(editor, rel_x, viewport.width)
+        };
+        let mut max_width = right.saturating_sub(left).saturating_sub(2).min(MAX_WIDTH);
+        // ... and takes a share of them at most (`text_width`). A menu is as wide as its
+        // entries.
+        if !is_menu && !self.fixed {
+            max_width = max_width.min(text_width(editor, right.saturating_sub(left)));
+        }
+        if let Some(width) = self.max_size.0 {
+            max_width = max_width.min(width.saturating_add(2));
+        }
+        if let Some(height) = self.max_size.1 {
+            max_height = max_height.min(height.saturating_add(2));
+        }
         render_borders = render_borders && max_height > 3 && max_width > 3;
         if render_borders {
             max_width -= 2;
@@ -186,16 +267,16 @@ impl<T: Component> Popup<T> {
 
         width = width.min(MAX_WIDTH);
         let height = if render_borders {
-            (child_height + 2).min(MAX_HEIGHT)
+            child_height.saturating_add(2).min(MAX_HEIGHT)
         } else {
             child_height.min(MAX_HEIGHT)
         };
         if render_borders {
             width += 2;
         }
-        if viewport.width <= rel_x + width + 2 {
-            rel_x = viewport.width.saturating_sub(width + 2);
-            width = viewport.width.saturating_sub(rel_x + 2)
+        if right <= rel_x + width + 2 {
+            rel_x = right.saturating_sub(width + 2).max(left);
+            width = right.saturating_sub(rel_x + 2)
         }
 
         let area = match final_pos {
@@ -206,7 +287,7 @@ impl<T: Component> Popup<T> {
             Open::Below => {
                 rel_y += 1;
                 let y_max = viewport.bottom().min(height + rel_y);
-                Rect::new(rel_x, rel_y, width, y_max - rel_y)
+                Rect::new(rel_x, rel_y, width, y_max.saturating_sub(rel_y))
             }
         };
         RenderInfo {
@@ -269,6 +350,14 @@ impl<T: Component> Component for Popup<T> {
             }
             _ => return EventResult::Ignored(None),
         };
+        let Some(key) =
+            super::component_key(cx.editor, helix_view::component_keys::Component::Popup, key)
+        else {
+            return EventResult::Consumed(None);
+        };
+        // What the contents get to see is the key after the popup's table (the menu of a
+        // completion popup has a table of its own).
+        let event = &Event::Key(key);
 
         if key!(Esc) == key && self.ignore_escape_key {
             return EventResult::Ignored(None);
@@ -333,13 +422,19 @@ impl<T: Component> Component for Popup<T> {
         } else {
             cx.editor.theme.get("ui.popup")
         };
-        surface.clear_with(area, background);
+        // Only inside the border, when there is one (see `clear_bordered`).
+        crate::ui::clear_bordered(
+            surface,
+            area,
+            background,
+            render_borders && !crate::ui::border_cells_take_background(&cx.editor.config()),
+        );
 
         let mut inner = area;
         if render_borders {
-            let border_type = BorderType::new(cx.editor.config().rounded_corners);
             inner = area.inner(Margin::all(1));
-            Widget::render(Block::bordered().border_type(border_type), area, surface);
+            // A gradient when `gradient-borders` is on, else the common border color.
+            self.border.render(area, surface, cx.editor);
         }
         let border = usize::from(render_borders);
 
@@ -353,7 +448,7 @@ impl<T: Component> Component for Popup<T> {
         self.contents.render(inner, surface, cx);
 
         // render scrollbar if contents do not fit
-        if self.has_scrollbar {
+        if self.has_scrollbar && inner.width > 0 {
             let win_height = inner.height as usize;
             let len = child_height as usize;
             let fits = len <= win_height;
@@ -364,10 +459,11 @@ impl<T: Component> Component for Popup<T> {
                 let scroll_line = (win_height - scroll_height) * scroll
                     / std::cmp::max(1, len.saturating_sub(win_height));
 
-                let mut cell;
+                let x = inner.right() - 1 + border as u16;
                 for i in 0..win_height {
-                    cell =
-                        &mut surface[(inner.right() - 1 + border as u16, inner.top() + i as u16)];
+                    let Some(cell) = surface.get_mut(x, inner.top() + i as u16) else {
+                        continue;
+                    };
 
                     let half_block = if render_borders { "▌" } else { "▐" };
 

@@ -9,7 +9,7 @@ pub const SYMBOL_CAPACITY: usize = 28;
 pub type Symbol = arrayvec::ArrayString<SYMBOL_CAPACITY>;
 
 /// One cell of the terminal. Contains one stylized grapheme.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub symbol: Symbol,
     /// Cached display width of `symbol` to avoid multiple recomputes in the hot path.
@@ -165,7 +165,58 @@ pub struct Buffer {
     /// The content of the buffer. The length of this Vec should always be equal to area.width *
     /// area.height
     pub content: Vec<Cell>,
+    /// Bytes for the terminal (graphics protocols) that are shown over some cells.
+    pub overlays: Vec<Overlay>,
 }
+
+/// Bytes that the terminal draws over `area` (an image, in one of the graphics protocols). They
+/// can't be part of a [`Cell`], they have to reach the terminal as they are, at the position of
+/// the area.
+///
+/// An overlay is sent when the previous frame didn't have one with the same area, `key` and
+/// cells below it, and the cells below it are drawn again when it goes away. Something drawn
+/// over its area after it (a popup) hides it for that frame.
+#[derive(Debug, Clone)]
+pub struct Overlay {
+    pub area: Rect,
+    /// Identifies the content. The same area with another key is another overlay.
+    pub key: u64,
+    pub payload: std::sync::Arc<[u8]>,
+    /// Sent when the overlay goes away, for terminals that keep the image in their memory.
+    pub cleanup: Option<std::sync::Arc<[u8]>>,
+    /// The text in the cells below is written again after the overlay, for the terminals that
+    /// put an image in place of the text of its cells (iTerm2's inline images), where the
+    /// kitty graphics protocol can show it below the text.
+    pub text_on_top: bool,
+    /// The cells below it when it was added (set by [`Buffer::add_overlay`]).
+    pub cells: u64,
+    /// Where the overlay is in the terminal's memory (a kitty image placement): an overlay of
+    /// the next frame in the same slot replaces it there, so it isn't taken away (`cleanup`)
+    /// first. A placement moved this way doesn't flicker.
+    pub slot: Option<u64>,
+    /// What `payload` needs in the terminal (the image data a kitty placement shows).
+    pub resource: Option<Resource>,
+}
+
+/// Bytes an [`Overlay`] needs in the terminal before it is shown: sent once before the first
+/// payload that needs them, and again only after the screen was cleared.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    /// Identifies the bytes.
+    pub id: u64,
+    pub load: std::sync::Arc<[u8]>,
+    /// Sent to free the terminal's memory: when the terminal is given back (exit, suspend), or
+    /// when many resources were sent and no overlay uses this one anymore.
+    pub free: Option<std::sync::Arc<[u8]>>,
+}
+
+impl PartialEq for Overlay {
+    fn eq(&self, other: &Self) -> bool {
+        self.area == other.area && self.key == other.key && self.cells == other.cells
+    }
+}
+
+impl Eq for Overlay {}
 
 impl Buffer {
     /// Returns a Buffer with all cells set to the default one
@@ -179,7 +230,11 @@ impl Buffer {
     pub fn filled(area: Rect, cell: &Cell) -> Buffer {
         let size = area.area();
         let content = vec![cell.clone(); size];
-        Buffer { area, content }
+        Buffer {
+            area,
+            content,
+            overlays: Vec::new(),
+        }
     }
 
     /// Returns a Buffer containing the given lines
@@ -508,6 +563,9 @@ impl Buffer {
 
         let mut index = self.index_of(x, y);
         let mut x_offset = x as usize;
+        // Never past the end of the row: the ellipsis (and, when truncating the start, the
+        // text laid out from the right) would land on the next row or outside of the buffer.
+        let width = width.min((self.area.right() - x) as usize);
         let width = if ellipsis { width - 1 } else { width };
         let graphemes = string.grapheme_indices(true);
         let max_offset = min(self.area.right() as usize, width.saturating_add(x as usize));
@@ -555,10 +613,12 @@ impl Buffer {
                 if width == 0 {
                     continue;
                 }
-                let start = index - width;
-                if start < start_index {
+                let Some(start) = index
+                    .checked_sub(width)
+                    .filter(|&start| start >= start_index)
+                else {
                     break;
-                }
+                };
                 self.content[start].set_symbol(s);
                 self.content[start].set_style(style(byte_offset));
                 for i in start + 1..index {
@@ -580,6 +640,8 @@ impl Buffer {
         }
 
         let mut x_offset = x as usize;
+        // Never past the end of the row (see `set_string_truncated`).
+        let width = width.min(self.area.right() - x);
         let last_col = x
             .saturating_add(width)
             .saturating_sub(1)
@@ -601,10 +663,12 @@ impl Buffer {
                 if width == 0 {
                     continue;
                 }
-                let start = index - width;
-                if start < start_index {
+                let Some(start) = index
+                    .checked_sub(width)
+                    .filter(|&start| start >= start_index)
+                else {
                     break;
-                }
+                };
                 self.content[start].set_symbol(s);
                 self.content[start].set_style(span.style);
                 for i in start + 1..index {
@@ -660,6 +724,9 @@ impl Buffer {
 
     /// Set all cells in the [area](Rect) to the given [Style]
     pub fn set_style(&mut self, area: Rect, style: Style) {
+        // Clamp to buffer bounds: the rows of a squeezed view (a statusline of height 0, say)
+        // can lie past the bottom of the screen.
+        let area = self.area.intersection(area);
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
                 self[(x, y)].set_style(style);
@@ -683,6 +750,38 @@ impl Buffer {
     pub fn reset(&mut self) {
         for c in &mut self.content {
             c.reset();
+        }
+        self.overlays.clear();
+    }
+
+    /// Shows `overlay` over its area, which has its final cells (blank, or the text over it).
+    pub fn add_overlay(&mut self, mut overlay: Overlay) {
+        overlay.cells = self.cells_of(overlay.area);
+        self.overlays.push(overlay);
+    }
+
+    /// A hash of the cells of `area`.
+    pub fn cells_of(&self, area: Rect) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let area = self.area.intersection(area);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                self[(x, y)].hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Marks the cells of the area as unknown, so that the next [`Buffer::diff`] against this
+    /// buffer draws them again, whatever they contain.
+    pub fn invalidate(&mut self, area: Rect) {
+        let area = self.area.intersection(area);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                // No cell is drawn with a NUL: this never equals one.
+                self[(x, y)].set_symbol("\0");
+            }
         }
     }
 
@@ -820,6 +919,89 @@ mod tests {
         let mut cell = Cell::default();
         cell.set_symbol(s);
         cell
+    }
+
+    #[test]
+    fn invalidated_cells_are_drawn_again() {
+        let mut previous = Buffer::empty(Rect::new(0, 0, 6, 3));
+        let next = Buffer::empty(Rect::new(0, 0, 6, 3));
+        assert!(previous.diff(&next).is_empty());
+
+        previous.invalidate(Rect::new(1, 1, 3, 2));
+        let redrawn: Vec<_> = previous
+            .diff(&next)
+            .iter()
+            .map(|(x, y, _)| (*x, *y))
+            .collect();
+        assert_eq!(redrawn, [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2)]);
+
+        // an area that sticks out of the buffer is cut
+        previous.invalidate(Rect::new(5, 2, 10, 10));
+        assert!(previous
+            .diff(&next)
+            .iter()
+            .any(|(x, y, _)| (*x, *y) == (5, 2)));
+    }
+
+    #[test]
+    fn truncated_strings_wider_than_the_row_stay_on_it() {
+        let area = Rect::new(0, 0, 5, 2);
+        for (ellipsis, truncate_start) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            for x in 0..5 {
+                for width in [1, 2, 4, 5, 9, 100] {
+                    let mut buffer = Buffer::empty(area);
+                    // the last row: nothing comes after it to absorb a write past its end
+                    buffer.set_string_truncated(
+                        x,
+                        1,
+                        "日本語 text",
+                        width,
+                        |_| Style::default(),
+                        ellipsis,
+                        truncate_start,
+                    );
+                    let mut buffer = Buffer::empty(area);
+                    buffer.set_string_truncated(
+                        x,
+                        0,
+                        "abcdefgh",
+                        width,
+                        |_| Style::default(),
+                        ellipsis,
+                        truncate_start,
+                    );
+                    // the first row is the only one written to
+                    for col in 0..5 {
+                        assert_eq!(buffer[(col, 1)].symbol.as_str(), " ", "x {x} width {width}");
+                    }
+                }
+            }
+        }
+
+        let mut buffer = Buffer::empty(area);
+        buffer.set_string_truncated(2, 0, "abcdefgh", 50, |_| Style::default(), true, false);
+        assert_eq!(buffer, Buffer::with_lines(vec!["  ab…", "     "]));
+        let mut buffer = Buffer::empty(area);
+        buffer.set_string_truncated(2, 0, "abcdefgh", 50, |_| Style::default(), true, true);
+        assert_eq!(buffer, Buffer::with_lines(vec!["  …h ", "     "]));
+    }
+
+    #[test]
+    fn truncated_spans_wider_than_the_row_stay_on_it() {
+        let area = Rect::new(0, 0, 5, 2);
+        for x in 0..5 {
+            for width in [1, 2, 5, 9, 100] {
+                let mut buffer = Buffer::empty(area);
+                buffer.set_spans_truncated(x, 1, &Spans::from("日本語 text"), width);
+                let mut buffer = Buffer::empty(area);
+                buffer.set_spans_truncated(x, 0, &Spans::from("abcdefgh"), width);
+                for col in 0..5 {
+                    assert_eq!(buffer[(col, 1)].symbol.as_str(), " ", "x {x} width {width}");
+                }
+            }
+        }
     }
 
     #[test]

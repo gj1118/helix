@@ -24,7 +24,6 @@ use crate::{
     args::Args,
     compositor::{Compositor, Event},
     config::Config,
-    events::OnModeSwitch,
     handlers,
     job::{Job, Jobs},
     keymap::Keymaps,
@@ -35,17 +34,26 @@ use log::{debug, error, info, warn};
 use std::{
     collections::HashMap,
     io::{stdin, IsTerminal},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-use helix_event::register_hook;
-use helix_plugin::{EventData, EventType, PluginConfig, PluginEvent, PluginManager};
-use helix_view::events::{DiagnosticsDidChange, DocumentDidOpen, SelectionDidChange};
-use std::sync::Mutex;
+use crate::plugin_events;
+use helix_plugin::{EventData, EventType, EventValue, PluginConfig, PluginEvent, PluginManager};
 
-helix_event::runtime_local! {
-    static PENDING_PLUGIN_EVENTS: Mutex<Vec<PluginEvent>> = Mutex::new(Vec::new());
+/// The window title `title-format` asks for. Shell commands (`%sh{...}`) are not run: the title
+/// is expanded for every frame.
+fn window_title(editor: &Editor) -> Result<String, String> {
+    use helix_core::command_line::Token;
+    use helix_view::expansion;
+
+    let format = &editor.config().title_format;
+    if expansion::has_shell_expansion(format) {
+        return Err("shell commands (`%sh{...}`) are not supported in the title".to_string());
+    }
+    expansion::expand(editor, Token::expand(format.as_str()))
+        .map(|title| title.into_owned())
+        .map_err(|err| err.to_string())
 }
 
 #[cfg_attr(windows, allow(unused_imports))]
@@ -80,7 +88,7 @@ type TerminalEvent = crossterm::event::Event;
 type Terminal = tui::terminal::Terminal<TerminalBackend>;
 
 pub struct Application {
-    compositor: Compositor,
+    pub compositor: Compositor,
     terminal: Terminal,
     /// Pointer shape last sent to the terminal.
     pointer_shape: helix_view::editor::PointerShape,
@@ -91,10 +99,46 @@ pub struct Application {
     signals: Signals,
     jobs: Jobs,
     lsp_progress: LspProgressMap,
+    /// What the language server message being handled changes on screen (see [`LspRedraw`]).
+    lsp_redraw: LspRedraw,
+    /// A frame is on its way for the messages that change only the background (see
+    /// [`LspRedraw::Later`]).
+    lsp_redraw_later: Arc<std::sync::atomic::AtomicBool>,
     plugin_manager: Arc<PluginManager>,
+    /// The language servers each document was last seen attached to, for `lsp_attach`.
+    /// Finds the plugin events without a hook of their own (windows, renames, theme...).
+    plugin_watch: plugin_events::Watch,
+    /// The id of the plugin popup that is shown.
+    plugin_popup: Option<u64>,
+    /// Where items added to the open plugin pickers go, by picker id.
+    plugin_pickers:
+        HashMap<u64, crate::ui::picker::Injector<helix_plugin::types::PluginPickerItem, u64>>,
+    /// The configured keys, under the plugins' bindings (`helix.keymap`).
+    base_keys: HashMap<helix_view::document::Mode, crate::keymap::KeyTrie>,
+    /// The version of the plugins' bindings merged into the keys (`None`: merge again).
+    /// The version of the plugins' bindings merged into the keys, and the language of the
+    /// focused buffer they were merged for (when some are for some languages only).
+    applied_keymaps: Option<(u64, Option<String>, Option<helix_view::DocumentId>)>,
+    /// Why the last window title could not be expanded (logged once, not for every frame).
+    title_error: Option<String>,
     ui_receiver: tokio::sync::mpsc::UnboundedReceiver<crate::plugin_registry::UiRequest>,
 
     theme_mode: Option<theme::Mode>,
+    /// The socket of `hx --remote` (see [`crate::remote`]).
+    remote: Option<crate::remote::Server>,
+}
+
+/// The next request of `hx --remote`; never, without a socket.
+async fn next_remote_or_never(
+    remote: &mut Option<crate::remote::Server>,
+) -> crate::remote::Incoming {
+    match remote {
+        Some(server) => match server.requests.recv().await {
+            Some(incoming) => incoming,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(feature = "integration")]
@@ -104,6 +148,21 @@ fn setup_integration_logging() {
         .unwrap_or(log::LevelFilter::Info);
 
     crate::logging::init_stdout(level);
+}
+
+/// Whether an input event a layer `consumed` needs a new frame. A plain mouse move changes
+/// nothing that is drawn (the pointer's shape is sent on its own): no frame for each of the
+/// many moves the terminal reports, which panels, pickers and prompts consume.
+fn needs_frame(event: &helix_view::input::Event, consumed: bool) -> bool {
+    use helix_view::input::{Event, MouseEvent, MouseEventKind};
+    let moved = matches!(
+        event,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            ..
+        })
+    );
+    consumed && !moved
 }
 
 impl Application {
@@ -132,6 +191,10 @@ impl Application {
         let backend = TestBackend::new(120, 150);
 
         let theme_mode = backend.get_theme_mode();
+        #[cfg(all(not(windows), not(feature = "integration")))]
+        let kitty_multi_cursor_support = backend.supports_kitty_multi_cursor();
+        #[cfg(any(windows, feature = "integration"))]
+        let kitty_multi_cursor_support = false;
         let mut terminal = Terminal::new(backend)?;
         let area = terminal.size();
         let mut compositor = Compositor::new(area);
@@ -159,8 +222,12 @@ impl Application {
             old_file_locs,
         );
 
-        // The floating explorer reopens where it was left last time.
-        editor.explorer_panel.floating_geometry = helix_view::explorer::load_floating_geometry();
+        editor.kitty_multi_cursor_support = kitty_multi_cursor_support;
+
+        if let Err(err) = editor.reload_snippets() {
+            log::error!("Failed to load snippets: {err:#}");
+            editor.set_error(format!("Failed to load snippets: {err:#}"));
+        }
 
         // Load cross-session history into registers when enabled.
         if persistence_config.commands {
@@ -222,7 +289,13 @@ impl Application {
             );
         }
 
-        if args.load_tutor {
+        if args.diff {
+            let files: Vec<PathBuf> = args.files.keys().cloned().collect();
+            let [old, new] = files.as_slice() else {
+                anyhow::bail!("--diff takes two files: the old version and the new one");
+            };
+            crate::commands::diff::diff_files(&mut editor, old, new)?;
+        } else if args.load_tutor {
             let path = helix_loader::runtime_file(Path::new("tutor"));
             editor.open(&path, Action::VerticalSplit)?;
             // Unset path to prevent accidentally saving to the original tutor file.
@@ -230,18 +303,38 @@ impl Application {
         } else if !args.files.is_empty() {
             let mut files_it = args.files.into_iter().peekable();
 
-            // If the first file is a directory, skip it and open a picker
+            // If the first file is a directory, skip it and open the explorer on it, with the
+            // keyboard in the tree (`[editor.explorer] open-on-directory`), or a file picker
             if let Some((first, _)) = files_it.next_if(|(p, _)| p.is_dir()) {
-                let picker = ui::file_picker(&editor, first);
-                compositor.push(Box::new(overlaid(
-                    picker,
-                    editor.config().fullscreen_overlay,
-                )));
+                let explorer = editor
+                    .config()
+                    .explorer
+                    .open_on_directory
+                    .then(|| ui::explorer::Explorer::new(&first, &editor));
+                match explorer {
+                    Some(Ok(explorer)) => {
+                        editor.explorer_panel.visible = true;
+                        editor.explorer_panel.focused = true;
+                        compositor.push(Box::new(explorer));
+                    }
+                    explorer => {
+                        if let Some(Err(err)) = explorer {
+                            editor.set_error(format!("Failed to open explorer: {err}"));
+                        }
+                        let picker = ui::file_picker(&editor, first);
+                        compositor.push(Box::new(overlaid(
+                            picker,
+                            editor.config().fullscreen_overlay,
+                        )));
+                    }
+                }
             }
 
             // If there are any more files specified, open them
             if files_it.peek().is_some() {
                 let mut nr_of_files = 0;
+                // the documents given a place to open at (`hx file:LINE`)
+                let mut placed = Vec::new();
                 for (file, pos) in files_it {
                     nr_of_files += 1;
                     if file.is_dir() {
@@ -297,6 +390,7 @@ impl Application {
                                 })
                                 .collect();
                             doc.set_selection(view_id, selection);
+                            placed.push(doc_id);
                         }
                     }
                 }
@@ -310,10 +404,13 @@ impl Application {
                         nr_of_files,
                         if nr_of_files == 1 { "" } else { "s" } // avoid "Loaded 1 files." grammo
                     ));
-                    // align the view to center after all files are loaded,
-                    // does not affect views without pos since it is at the top
+                    // align the view to center after all files are loaded, when the file shown
+                    // was given a place to open at: one opening where its cursor was last keeps
+                    // the scroll it had
                     let (view, doc) = current!(editor);
-                    align_view(doc, view, Align::Center);
+                    if placed.contains(&doc.id()) {
+                        align_view(doc, view, Align::Center);
+                    }
                 }
             } else {
                 editor.new_file(Action::VerticalSplit);
@@ -338,8 +435,9 @@ impl Application {
         ])
         .context("build signal handler")?;
 
+        let plugin_config = Self::plugin_settings(&config.load());
         let plugin_manager =
-            PluginManager::new(PluginConfig::default()).expect("Failed to create plugin manager");
+            PluginManager::new(plugin_config).expect("Failed to create plugin manager");
 
         let (ui_handler, ui_receiver) = crate::plugin_registry::get_ui_handler();
 
@@ -355,64 +453,39 @@ impl Application {
             if let Err(e) = plugin_manager.initialize(&mut editor) {
                 log::error!("Failed to initialize plugin manager: {}", e);
             } else {
-                log::warn!("Plugin system initialized");
-                editor.set_status("Plugin system initialized");
+                log::info!("Plugin system initialized");
+                // Not over what a plugin (or a permission warning) said while loading.
+                if editor.get_status().is_none() {
+                    editor.set_status("Plugin system initialized");
+                }
             }
         }
         let plugin_manager = Arc::new(plugin_manager);
 
-        register_hook!(move |event: &mut DocumentDidOpen<'_>| {
-            if let Ok(mut events) = PENDING_PLUGIN_EVENTS.lock() {
-                events.push(PluginEvent {
-                    event_type: EventType::OnBufferOpen,
-                    data: EventData::Buffer {
-                        document_id: event.doc,
-                        path: Some(event.path.clone()),
-                    },
-                });
-            }
-            helix_event::request_redraw();
-            Ok(())
-        });
-
-        register_hook!(move |event: &mut SelectionDidChange<'_>| {
-            if let Ok(mut events) = PENDING_PLUGIN_EVENTS.lock() {
-                events.push(PluginEvent {
-                    event_type: EventType::OnSelectionChange,
-                    data: EventData::Buffer {
-                        document_id: event.doc.id(),
-                        path: event.doc.path().map(|p: &std::path::Path| p.to_path_buf()),
-                    },
-                });
-            }
-            Ok(())
-        });
-
-        register_hook!(move |event: &mut DiagnosticsDidChange<'_>| {
-            if let Ok(mut events) = PENDING_PLUGIN_EVENTS.lock() {
-                events.push(PluginEvent {
-                    event_type: EventType::OnLspDiagnostic,
-                    data: EventData::Buffer {
-                        document_id: event.doc,
-                        path: None, // We could look it up but doc_id is usually enough
-                    },
-                });
-            }
-            Ok(())
-        });
-
-        register_hook!(move |event: &mut OnModeSwitch<'_, '_>| {
-            let old_mode = format!("{:?}", event.old_mode);
-            let new_mode = format!("{:?}", event.new_mode);
-            if let Ok(mut events) = PENDING_PLUGIN_EVENTS.lock() {
-                events.push(PluginEvent {
-                    event_type: EventType::OnModeChange,
-                    data: EventData::ModeChange { old_mode, new_mode },
-                });
-            }
-            helix_event::request_redraw();
-            Ok(())
-        });
+        // Without plugins nothing would ever take the queued events but the next frame, which
+        // throws them away: don't queue them (a path and a string per selection change and key).
+        if plugin_manager.is_enabled() {
+            plugin_events::register_hooks();
+            editor.pre_save_hook = Some(Self::plugin_pre_save_hook(plugin_manager.clone()));
+            let commands = plugin_manager.clone();
+            editor.command_hook = Some(Box::new(move |editor, name, args| {
+                commands.run_hook(
+                    editor,
+                    PluginEvent::with_fields(
+                        EventType::OnCommandPre,
+                        vec![("name", name.into()), ("args", args.into())],
+                    ),
+                )
+            }));
+            let completions = plugin_manager.clone();
+            editor.plugin_completion_hook = Some(Box::new(move |editor, request| {
+                // Plugin code that is running already holds the engine: no completions then.
+                if completions.engine().try_write().is_none() {
+                    return Vec::new();
+                }
+                completions.complete(editor, request)
+            }));
+        }
 
         // Fire OnBufferOpen for already opened documents
         let docs: Vec<_> = editor
@@ -434,8 +507,19 @@ impl Application {
                 log::error!("Failed to fire plugin event for startup doc: {}", e);
             }
         }
+        let ready = PluginEvent {
+            event_type: EventType::OnReady,
+            data: EventData::None,
+        };
+        if let Err(e) = plugin_manager.fire_event(&mut editor, ready) {
+            log::error!("Failed to fire plugin event: {}", e);
+        }
 
-        let app = Self {
+        // What exists at startup is no event: plugins had `ready`.
+        let plugin_watch = plugin_events::Watch::new(&editor);
+        let base_keys = config.load().keys.clone();
+
+        let mut app = Self {
             compositor,
             terminal,
             pointer_shape: helix_view::editor::PointerShape::Default,
@@ -444,32 +528,185 @@ impl Application {
             signals,
             jobs,
             lsp_progress: LspProgressMap::new(),
+            lsp_redraw: LspRedraw::Now,
+            lsp_redraw_later: Default::default(),
             plugin_manager,
+            plugin_watch,
+            base_keys,
+            applied_keymaps: Some((0, None, None)),
+            plugin_pickers: HashMap::new(),
+            plugin_popup: None,
+            title_error: None,
             ui_receiver,
+            remote: None,
             theme_mode,
         };
+        // Bindings plugins set while loading.
+        app.apply_plugin_keymaps();
 
         Ok(app)
     }
 
-    fn handle_plugin_events(&mut self) {
-        let events = {
-            let mut lock = match PENDING_PLUGIN_EVENTS.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::take(&mut *lock)
-        };
+    /// Merges the plugins' key bindings over the configured keys when they changed, or when
+    /// the focused buffer's language changed and some are for some languages only: the
+    /// keymap reads the keys of the config.
+    /// The `[plugins]` table of `config`. The integration tests don't load plugins unless a
+    /// test asks for them with its own table: the default directories are the user's own
+    /// (`~/.config/helix/plugins`), and every test would run with whatever is there (an
+    /// auto-save plugin, say), each one loading them again.
+    fn plugin_settings(config: &Config) -> PluginConfig {
+        if cfg!(feature = "integration") && config.plugins.is_none() {
+            PluginConfig {
+                enabled: false,
+                ..PluginConfig::default()
+            }
+        } else {
+            config.plugin_config()
+        }
+    }
 
+    /// Puts the `[plugins]` settings of a config read again (`:config-reload`) in place: when
+    /// they changed, the plugins are loaded again with them (a plugin's `config` and
+    /// permissions, the directories), and their key bindings applied.
+    pub fn apply_plugin_settings(
+        &mut self,
+        settings: PluginConfig,
+    ) -> anyhow::Result<helix_plugin::ConfigUpdate> {
+        let update = self
+            .plugin_manager
+            .update_config(&mut self.editor, settings)?;
+        if update == helix_plugin::ConfigUpdate::Reloaded {
+            self.applied_keymaps = None;
+            self.apply_plugin_keymaps();
+        }
+        Ok(update)
+    }
+
+    fn apply_plugin_keymaps(&mut self) {
+        let keymaps = &self.editor.plugin_keymaps;
+        let language = keymaps
+            .has_language_bindings()
+            .then(|| {
+                let doc = self.editor.tree.get(self.editor.tree.focus).doc;
+                self.editor
+                    .document(doc)
+                    .and_then(|doc| doc.language_name().map(str::to_string))
+            })
+            .flatten();
+        let document = keymaps
+            .has_buffer_bindings()
+            .then(|| self.editor.tree.get(self.editor.tree.focus).doc);
+        let applied = (keymaps.version, language, document);
+        if self.applied_keymaps.as_ref() == Some(&applied) {
+            return;
+        }
+        let mut keys = self.base_keys.clone();
+        // the bindings for all buffers first: those for the focused buffer's language go over
+        // them, and those for the focused buffer over these
+        let (general, scoped): (Vec<_>, Vec<_>) = keymaps
+            .bindings
+            .iter()
+            .filter(|binding| binding.applies_to(applied.1.as_deref(), applied.2))
+            .partition(|binding| binding.languages.is_none() && binding.document.is_none());
+        let (for_buffer, for_language): (Vec<_>, Vec<_>) = scoped
+            .into_iter()
+            .partition(|binding| binding.document.is_some());
+        for binding in general.into_iter().chain(for_language).chain(for_buffer) {
+            let command = match binding.command.parse::<crate::commands::MappableCommand>() {
+                Ok(crate::commands::MappableCommand::Typable { name, args, doc }) => {
+                    crate::commands::MappableCommand::Typable {
+                        name,
+                        args,
+                        doc: binding.description.clone().unwrap_or(doc),
+                    }
+                }
+                Ok(command) => command,
+                Err(err) => {
+                    log::error!(
+                        "Plugin '{}': cannot bind {:?}: {err}",
+                        binding.plugin,
+                        binding.command
+                    );
+                    continue;
+                }
+            };
+            if let Some(trie) = keys.get_mut(&binding.mode) {
+                trie.bind(
+                    &binding.keys,
+                    crate::keymap::KeyTrie::MappableCommand(command),
+                );
+                if let (Some(menu), Some((_, path))) = (&binding.menu, binding.keys.split_last()) {
+                    trie.name_menu(path, menu);
+                }
+            }
+        }
+        let mut config = (**self.config.load()).clone();
+        config.keys = keys;
+        self.config.store(Arc::new(config));
+        self.applied_keymaps = Some(applied);
+    }
+
+    /// Whether plugins are loaded (never in the integration tests).
+    pub fn plugins_enabled(&self) -> bool {
+        self.plugin_manager.is_enabled()
+    }
+
+    /// Runs the plugins' `buffer_pre_save` handlers before [`Editor::save`] writes a document.
+    fn plugin_pre_save_hook(plugin_manager: Arc<PluginManager>) -> helix_view::editor::PreSaveHook {
+        Box::new(move |editor, document_id| {
+            let event = PluginEvent {
+                event_type: EventType::OnBufferPreSave,
+                data: EventData::Buffer {
+                    document_id,
+                    path: editor
+                        .document(document_id)
+                        .and_then(|doc| doc.path().map(PathBuf::from)),
+                },
+            };
+            // Plugin code that is running already (a handler or command that writes) holds the
+            // engine and has the editor: running handlers now would hand the editor out twice.
+            // They hear of the save with the next frame instead.
+            // A handler returning `false` cancels the save.
+            let plugin_code_running = plugin_manager.engine().try_write().is_none();
+            if plugin_code_running {
+                plugin_events::queue(event);
+                true
+            } else {
+                plugin_manager.run_hook(editor, event)
+            }
+        })
+    }
+
+    fn handle_plugin_events(&mut self) {
+        if !self.plugin_manager.is_enabled() {
+            return;
+        }
+        let mut events = plugin_events::take();
+        events.extend(self.plugin_watch.events(&self.editor));
         for event in events {
             if let Err(e) = self.plugin_manager.fire_event(&mut self.editor, event) {
                 log::error!("Failed to fire plugin event: {}", e);
             }
         }
+        // the plugins' own events (`helix.emit`)
+        self.plugin_manager.fire_custom_events(&mut self.editor);
+    }
+
+    /// Runs the handlers of an event now (not before the next frame).
+    fn fire_plugin_event_now(&mut self, event: PluginEvent) {
+        if !self.plugin_manager.is_enabled() || !event.event_type.is_subscribed() {
+            return;
+        }
+        if let Err(e) = self.plugin_manager.fire_event(&mut self.editor, event) {
+            log::error!("Failed to fire plugin event: {}", e);
+        }
     }
 
     async fn render(&mut self) {
         self.handle_plugin_events();
+        // (a window opened since the plugins' bar last changed gets it)
+        self.editor.sync_window_bars();
+        self.apply_plugin_keymaps();
 
         if self.compositor.full_redraw {
             self.terminal.clear().expect("Cannot clear the terminal");
@@ -482,9 +719,13 @@ impl Application {
             scroll: None,
             plugin_manager: Some(self.plugin_manager.clone()),
         };
+        // What plugin code run before this frame asked of the compositor (a picker...).
+        self.compositor.run_deferred(&mut cx);
 
         helix_event::start_frame();
         cx.editor.needs_redraw = false;
+        // Scrolling brings lenses on screen that the server hasn't given a title yet.
+        handlers::code_lenses::resolve_visible_code_lenses(cx.editor);
 
         let area = self
             .terminal
@@ -493,15 +734,49 @@ impl Application {
 
         // TODO: need to recalculate view tree if necessary
 
+        cx.editor.cell_size = self.terminal.backend().cell_size();
+        cx.editor.kitty_graphics = self.terminal.backend().supports_kitty_graphics();
         let surface = self.terminal.current_buffer_mut();
 
+        // A smooth scroll under way draws the view where this frame shows it; the view is
+        // put back where the command put it once the frame (and its cursor) is drawn.
+        let scroll_frame = cx.editor.begin_scroll_frame();
         self.compositor.render(area, surface, &mut cx);
+        // The secondary cursors the terminal draws (kitty's multiple cursors protocol), except
+        // where something was drawn over them since the editor drew its views.
+        let secondary_cursors = self
+            .compositor
+            .find::<ui::EditorView>()
+            .map(|editor_view| editor_view.terminal_secondary_cursors(surface))
+            .unwrap_or_default();
+        self.terminal.set_secondary_cursors(secondary_cursors);
         let (pos, kind) = self.compositor.cursor(area, &self.editor);
+        self.editor.end_scroll_frame(scroll_frame);
         // reset cursor cache
         self.editor.cursor_cache.reset();
 
+        // The window title (`set-title`), sent with the frame when it changed.
+        let title = self.editor.config().set_title.then(|| {
+            window_title(&self.editor).unwrap_or_else(|err| {
+                if self.title_error.as_ref() != Some(&err) {
+                    log::error!("Failed to expand the window title (`title-format`): {err}");
+                    self.title_error = Some(err);
+                }
+                "hx".to_string()
+            })
+        });
+        self.terminal.set_title(title.as_deref());
+
         let pos = pos.map(|pos| (pos.col as u16, pos.row as u16));
         self.terminal.draw(pos, kind).unwrap();
+
+        // What the frame itself told the plugins (a prompt it showed reports that it is open)
+        // gets a frame of its own: they would otherwise hear of it, and change what they show
+        // (the inline diagnostics hide their panel), only with the next key, and the prompt
+        // would be drawn next to what they no longer want shown.
+        if self.plugin_manager.is_enabled() && plugin_events::has_pending() {
+            helix_event::request_redraw();
+        }
     }
 
     pub async fn event_loop<S>(&mut self, input_stream: &mut S)
@@ -517,16 +792,57 @@ impl Application {
         }
     }
 
+    /// Runs the job callbacks that are waiting, a bounded number of them.
+    ///
+    /// Input is handled before anything else (the `biased` select of the event loop), so
+    /// during a long burst of it (text pasted as keys, a held key over a slow frame, mouse
+    /// movement) the callbacks were never run. Their queue filled up, the handlers' tasks
+    /// blocked on it (`dispatch_blocking`) and stopped reading their own queues, and every
+    /// key then waited on those in turn (`send_blocking`): 10 ms and more per event, with
+    /// callbacks dropped. Run before each input event, they can't pile up, and they run in
+    /// the order they would with keys typed one at a time: a callback queued before a key
+    /// (closing the prompts when a view loses focus, say) doesn't act on what that key opens.
+    fn drain_job_callbacks(&mut self) {
+        const MAX_PER_EVENT: usize = 64;
+        let mut ran = false;
+        for _ in 0..MAX_PER_EVENT {
+            let Ok(callback) = self.jobs.callbacks.try_recv() else {
+                break;
+            };
+            if let Some(job) = self.jobs.handle_callback(
+                &mut self.editor,
+                &mut self.compositor,
+                Ok(Some(callback)),
+            ) {
+                self.jobs.add(job);
+            }
+            ran = true;
+        }
+        if ran {
+            helix_event::request_redraw();
+        }
+    }
+
     pub async fn event_loop_until_idle<S>(&mut self, input_stream: &mut S) -> bool
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
+        // for integration tests only: a call without any input (`send_keys("")`, to let a
+        // frame pass) is idle once the idle timeout is over, even when nothing else happens:
+        // the last call cleared the timer when it reported idle
+        #[cfg(feature = "integration")]
+        self.editor.reset_idle_timer();
         loop {
             if self.editor.should_close() {
                 return false;
             }
 
             use futures_util::StreamExt;
+
+            // The frames of a smooth scroll do not keep the editor busy: a test sees the
+            // scroll on its way once the idle timeout is over.
+            #[cfg(feature = "integration")]
+            let mut scroll_frame = false;
 
             tokio::select! {
                 biased;
@@ -537,6 +853,9 @@ impl Application {
                     };
                 }
                 Some(event) = input_stream.next() => {
+                    // What was handed to the editor before this event came is done first,
+                    // as it is when the keys come one at a time.
+                    self.drain_job_callbacks();
                     self.handle_terminal_events(event).await;
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
@@ -566,7 +885,16 @@ impl Application {
                     self.handle_ui_request(request).await;
                     self.render().await;
                 }
+                incoming = next_remote_or_never(&mut self.remote) => {
+                    self.handle_remote(incoming);
+                    self.render().await;
+                }
                 event = self.editor.wait_event() => {
+                    #[cfg(feature = "integration")]
+                    {
+                        scroll_frame = matches!(event, EditorEvent::Redraw)
+                            && self.editor.scroll_animation.is_some();
+                    }
                     let _idle_handled = self.handle_editor_event(event).await;
 
                     #[cfg(feature = "integration")]
@@ -575,19 +903,46 @@ impl Application {
                         // set in `handle_document_write`) can run before the `DocumentSavedEvent` is processed. Slow file I/O on Windows
                         // (atomic_save's rename/fsync dance over the still-open temp file) makes this race observable.
                         // Errors produce an event too, so it cannot hang.
-                        if _idle_handled && self.editor.write_count == 0 {
+                        if _idle_handled
+                            && self.editor.write_count == 0
+                            && self.editor.pending_quit.is_none()
+                            && self.jobs.wait_futures.is_empty()
+                            && !crate::commands::shell_jobs_running()
+                        {
                             return true;
                         }
                     }
                 }
             }
 
+            self.finish_pending_quit();
+
             // for integration tests only, reset the idle timer after every
             // event to signal when test events are done processing
             #[cfg(feature = "integration")]
-            {
+            if !scroll_frame {
                 self.editor.reset_idle_timer();
             }
+        }
+    }
+
+    /// Carries out a quit requested together with a save (`:wq`) once the saves are done.
+    fn finish_pending_quit(&mut self) {
+        let Some(pending) = self.editor.pending_quit else {
+            return;
+        };
+        if !self.jobs.wait_futures.is_empty() || self.editor.write_count > 0 {
+            return;
+        }
+        self.editor.pending_quit = None;
+        let mut cx = crate::compositor::Context {
+            editor: &mut self.editor,
+            jobs: &mut self.jobs,
+            scroll: None,
+            plugin_manager: Some(self.plugin_manager.clone()),
+        };
+        if let Err(err) = crate::commands::typed::run_pending_quit(&mut cx, pending) {
+            self.editor.set_error(err.to_string());
         }
     }
 
@@ -606,11 +961,19 @@ impl Application {
                     old_config: &app_config.editor,
                     editor: &mut self.editor,
                 });
+                // Applied: what follows builds on it (unless a newer change is on its way).
+                if self.editor.pending_config.as_deref() == Some(&*editor_config) {
+                    self.editor.pending_config = None;
+                }
                 app_config.editor = *editor_config;
                 if let Err(err) = self.terminal.reconfigure((&app_config.editor).into()) {
                     self.editor.set_error(err.to_string());
                 };
                 self.config.store(Arc::new(app_config));
+                // `:set editor-config`: the open files follow.
+                if old_editor_config.editor_config != self.editor.config().editor_config {
+                    self.refresh_editor_configs();
+                }
             }
             ConfigEvent::ThemeChanged => {
                 let _ = self.terminal.backend_mut().set_background_color(
@@ -636,6 +999,7 @@ impl Application {
     }
 
     fn refresh_config(&mut self) {
+        let mut plugins = None;
         let mut refresh_config = || -> Result<(), Error> {
             let default_config = Config::load_default()
                 .map_err(|err| anyhow::anyhow!("Failed to load config: {}", err))?;
@@ -660,8 +1024,6 @@ impl Application {
             // Re-parse any open documents with the new language config.
             let lang_loader = self.editor.syn_loader.load();
             for document in self.editor.documents.values_mut() {
-                // Re-detect .editorconfig
-                document.detect_editor_config();
                 document.detect_language(&lang_loader);
                 let diagnostics = Editor::doc_diagnostics(
                     &self.editor.language_servers,
@@ -672,18 +1034,44 @@ impl Application {
             }
 
             self.terminal.reconfigure((&default_config.editor).into())?;
+            // The plugins' bindings go over the keys read again.
+            self.base_keys = default_config.keys.clone();
+            self.applied_keymaps = None;
+            let plugin_settings = Self::plugin_settings(&default_config);
             // Store new config
             self.config.store(Arc::new(default_config));
+            self.apply_plugin_keymaps();
+            // Plugins' new settings: they are loaded again with them (what they say while
+            // loading, a missing permission say, is not hidden by "Config refreshed").
+            self.editor.clear_status();
+            plugins = Some(self.apply_plugin_settings(plugin_settings));
+            // Re-read the .editorconfig files, applying what changed (once the new config, with
+            // its `editor-config`, and the languages, whose indent is the fallback, are in).
+            self.refresh_editor_configs();
+            // On failure the previous snippets stay active.
+            self.editor
+                .reload_snippets()
+                .map_err(|err| anyhow::anyhow!("Snippets not reloaded: {err:#}"))?;
             Ok(())
         };
 
-        match refresh_config() {
-            Ok(_) => {
-                self.editor.set_status("Config refreshed");
+        let refreshed = refresh_config();
+        use helix_plugin::ConfigUpdate;
+        match (refreshed, plugins) {
+            (Err(err), _) => self.editor.set_error(err.to_string()),
+            (Ok(_), Some(Err(err))) => self
+                .editor
+                .set_error(format!("Config refreshed, plugins not reloaded: {err}")),
+            (Ok(_), Some(Ok(ConfigUpdate::NeedsRestart))) => self
+                .editor
+                .set_warning("Config refreshed; plugins are switched on or off at the next start"),
+            (Ok(_), Some(Ok(ConfigUpdate::Reloaded))) => {
+                if self.editor.get_status().is_none() {
+                    self.editor
+                        .set_status("Config refreshed, plugins reloaded with their settings");
+                }
             }
-            Err(err) => {
-                self.editor.set_error(err.to_string());
-            }
+            (Ok(_), _) => self.editor.set_status("Config refreshed"),
         }
     }
 
@@ -798,6 +1186,8 @@ impl Application {
     }
 
     pub async fn handle_idle_timeout(&mut self) {
+        // Like Vim's `CursorHold`: run now, a frame may not follow.
+        self.fire_plugin_event_now(PluginEvent::with_fields(EventType::OnIdle, Vec::new()));
         let mut cx = crate::compositor::Context {
             editor: &mut self.editor,
             jobs: &mut self.jobs,
@@ -810,11 +1200,54 @@ impl Application {
         }
     }
 
+    /// Reads the `.editorconfig` files of every open file again, applying what changed.
+    fn refresh_editor_configs(&mut self) {
+        for doc in self.editor.documents.values_mut() {
+            doc.refresh_editor_config();
+        }
+    }
+
+    /// After `saved` was written: when it is a `.editorconfig` file, reads it again for the
+    /// open files under its directory, applying what changed for them.
+    fn refresh_editor_config_after_save(&mut self, saved: &Path) {
+        if saved.file_name() != Some(std::ffi::OsStr::new(".editorconfig")) {
+            return;
+        }
+        let Some(dir) = saved.parent() else {
+            return;
+        };
+        let mut changed = 0;
+        for doc in self.editor.documents.values_mut() {
+            if doc.path().is_some_and(|path| path.starts_with(dir)) && doc.refresh_editor_config() {
+                changed += 1;
+            }
+        }
+        log::info!("EditorConfig {saved:?} saved: applied to {changed} open file(s)");
+    }
+
     pub fn handle_document_write(&mut self, doc_save_event: DocumentSavedEventResult) {
         let doc_save_event = match doc_save_event {
             Ok(event) => event,
             Err(err) => {
+                // Keep the editor (and the unsaved edits) open when a write fails.
+                self.editor.pending_quit = None;
                 self.editor.set_error(err.to_string());
+                let failed = err.downcast_ref::<helix_view::document::DocumentSaveFailed>();
+                let event = PluginEvent::with_fields(
+                    EventType::OnBufferSaveFailed,
+                    vec![
+                        (
+                            "document_id",
+                            failed.map_or(EventValue::Nil, |f| EventValue::Document(f.doc_id)),
+                        ),
+                        (
+                            "path",
+                            failed.map(|f| f.path.to_string_lossy().into_owned()).into(),
+                        ),
+                        ("error", err.to_string().into()),
+                    ],
+                );
+                self.fire_plugin_event_now(event);
                 return;
             }
         };
@@ -838,6 +1271,11 @@ impl Application {
         );
 
         doc.set_last_saved_revision(doc_save_event.revision, doc_save_event.save_time);
+        // A file saved (under a new name, say) is a recent one.
+        let saved_path = doc_save_event.path.clone();
+        self.editor.record_recent_file(&saved_path);
+        // A `.editorconfig` saved applies to the open files under its directory right away.
+        self.refresh_editor_config_after_save(&saved_path);
 
         let lines = doc_save_event.text.len_lines();
         let size = doc_save_event.text.len_bytes();
@@ -876,6 +1314,19 @@ impl Application {
             "'{}' written, {lines}L {size}",
             get_relative_path(&doc_save_event.path).to_string_lossy(),
         ));
+        // after the line above: theirs say more than it
+        // the commit message written: the commit
+        crate::commands::diff::commit_on_save(
+            &mut self.editor,
+            &mut self.jobs,
+            doc_save_event.doc_id,
+        );
+        // the result of a merge written: resolved when no conflicts are left
+        crate::commands::merge::merge_on_save(
+            &mut self.editor,
+            &mut self.jobs,
+            doc_save_event.doc_id,
+        );
 
         // Fire OnBufferPostSave event
         if let Err(e) = self.plugin_manager.fire_event(
@@ -895,27 +1346,131 @@ impl Application {
     async fn handle_ui_request(&mut self, request: crate::plugin_registry::UiRequest) {
         use crate::plugin_registry::UiRequest;
         match request {
+            UiRequest::OpenPicker {
+                picker,
+                plugin_name,
+                callback_id,
+            } => {
+                // Dropping the picker (closed with Esc) releases the pending callback.
+                let pending = crate::plugin_registry::PendingUiCallback::new(
+                    self.plugin_manager.clone(),
+                    plugin_name,
+                    callback_id,
+                );
+                let (id, docked) = (picker.id, picker.docked);
+                let picker = crate::plugin_registry::plugin_picker(picker, pending);
+                // Items added later go through its injector (until it is closed).
+                self.plugin_pickers.retain(|_, injector| injector.is_open());
+                self.plugin_pickers.insert(id, picker.injector());
+                if docked {
+                    ui::quickfix::dock(&mut self.compositor, &mut self.editor, picker);
+                } else {
+                    self.compositor.push(Box::new(overlaid(
+                        picker,
+                        self.editor.config().fullscreen_overlay,
+                    )));
+                }
+            }
+            UiRequest::PickerAdd { picker_id, items } => {
+                if let Some(injector) = self.plugin_pickers.get(&picker_id) {
+                    let closed = items.into_iter().any(|item| injector.push(item).is_err());
+                    if closed {
+                        self.plugin_pickers.remove(&picker_id);
+                    }
+                }
+            }
+            UiRequest::PickerClose { picker_id } => {
+                type PluginPicker = ui::Picker<helix_plugin::types::PluginPickerItem, u64>;
+                self.plugin_pickers.remove(&picker_id);
+                let overlaid = self
+                    .compositor
+                    .find_id::<ui::overlay::Overlay<PluginPicker>>(ui::picker::ID)
+                    .is_some_and(|overlay| *overlay.content.editor_data() == picker_id);
+                if overlaid {
+                    self.compositor.remove(ui::picker::ID);
+                }
+                let docked = self
+                    .compositor
+                    .find_id::<PluginPicker>(ui::quickfix::ID)
+                    .is_some_and(|picker| *picker.editor_data() == picker_id);
+                if docked {
+                    ui::quickfix::close(&mut self.compositor, &mut self.editor);
+                }
+            }
+            UiRequest::Deliver {
+                plugin_name,
+                callback_id,
+                value,
+            } => {
+                if let Err(e) = self.plugin_manager.handle_ui_callback(
+                    &mut self.editor,
+                    plugin_name,
+                    callback_id,
+                    value,
+                ) {
+                    log::error!("Plugin callback failed: {e}");
+                    self.editor.set_error(format!("Plugin error: {e}"));
+                }
+            }
+            UiRequest::Timer {
+                plugin_name,
+                timer_id,
+            } => {
+                if let Err(e) =
+                    self.plugin_manager
+                        .fire_timer(&mut self.editor, &plugin_name, timer_id)
+                {
+                    log::error!("{e}");
+                    self.editor.set_error(format!("Plugin error: {e}"));
+                }
+            }
+            UiRequest::Popup(popup) => {
+                let id = popup.id;
+                let area = self.editor.tree.area();
+                let component = crate::plugin_registry::plugin_popup(popup, &self.editor, area);
+                self.compositor
+                    .remove(crate::plugin_registry::PLUGIN_POPUP_ID);
+                self.compositor.push(component);
+                self.plugin_popup = Some(id);
+            }
+            UiRequest::PopupClose { popup_id } => {
+                let shown = self
+                    .compositor
+                    .has_id(crate::plugin_registry::PLUGIN_POPUP_ID);
+                if shown && self.plugin_popup == Some(popup_id) {
+                    self.compositor
+                        .remove(crate::plugin_registry::PLUGIN_POPUP_ID);
+                }
+            }
+            UiRequest::Quickfix { open } => {
+                if open {
+                    // The quicklist, as it is now (not the last list the panel showed).
+                    ui::quickfix::close(&mut self.compositor, &mut self.editor);
+                    self.compositor.last_quickfix = None;
+                    ui::quickfix::reopen(&mut self.compositor, &mut self.editor);
+                } else {
+                    ui::quickfix::close(&mut self.compositor, &mut self.editor);
+                }
+            }
             UiRequest::Prompt {
                 message,
                 default,
                 plugin_name,
                 callback_id,
             } => {
-                let plugin_manager = self.plugin_manager.clone();
+                // Dropping the prompt (e.g. on abort) releases the pending callback.
+                let pending = crate::plugin_registry::PendingUiCallback::new(
+                    self.plugin_manager.clone(),
+                    plugin_name,
+                    callback_id,
+                );
                 let prompt = crate::ui::Prompt::new(
                     message.into(),
                     None,
-                    |_editor, _input| Vec::new(),
+                    crate::ui::completers::none,
                     move |cx, input, event| {
                         if event == crate::ui::PromptEvent::Validate {
-                            let _ = plugin_manager.handle_ui_callback(
-                                cx.editor,
-                                plugin_name.clone(),
-                                callback_id,
-                                serde_json::Value::String(input.to_string()),
-                            );
-                        } else if event == crate::ui::PromptEvent::Abort {
-                            // Optionally handle abort
+                            pending.fire(cx.editor, serde_json::Value::String(input.to_string()));
                         }
                     },
                 );
@@ -931,28 +1486,22 @@ impl Application {
                 plugin_name,
                 callback_id,
             } => {
-                let plugin_manager = self.plugin_manager.clone();
+                let pending = crate::plugin_registry::PendingUiCallback::new(
+                    self.plugin_manager.clone(),
+                    plugin_name,
+                    callback_id,
+                );
                 let prompt = crate::ui::Prompt::new(
                     format!("{} (y/n) ", message).into(),
                     None,
-                    |_editor, _input| Vec::new(),
+                    crate::ui::completers::none,
                     move |cx, input, event| {
                         if event == crate::ui::PromptEvent::Validate {
                             let confirmed =
                                 input.to_lowercase() == "y" || input.to_lowercase() == "yes";
-                            let _ = plugin_manager.handle_ui_callback(
-                                cx.editor,
-                                plugin_name.clone(),
-                                callback_id,
-                                serde_json::Value::Bool(confirmed),
-                            );
+                            pending.fire(cx.editor, serde_json::Value::Bool(confirmed));
                         } else if event == crate::ui::PromptEvent::Abort {
-                            let _ = plugin_manager.handle_ui_callback(
-                                cx.editor,
-                                plugin_name.clone(),
-                                callback_id,
-                                serde_json::Value::Bool(false),
-                            );
+                            pending.fire(cx.editor, serde_json::Value::Bool(false));
                         }
                     },
                 );
@@ -960,24 +1509,29 @@ impl Application {
             }
             UiRequest::Picker {
                 items,
-                prompt: _prompt,
+                prompt,
                 plugin_name,
                 callback_id,
             } => {
-                let plugin_manager = self.plugin_manager.clone();
+                // Dropping the picker (e.g. closed with Esc) releases the pending callback.
+                let pending = crate::plugin_registry::PendingUiCallback::new(
+                    self.plugin_manager.clone(),
+                    plugin_name,
+                    callback_id,
+                );
                 let columns = [ui::PickerColumn::new("item", |item: &String, _data| {
                     item.as_str().into()
                 })];
                 let picker =
                     crate::ui::Picker::new(columns, 0, items, (), move |cx, item, _action| {
-                        let _ = plugin_manager.handle_ui_callback(
-                            cx.editor,
-                            plugin_name.clone(),
-                            callback_id,
-                            serde_json::Value::String(item.clone()),
-                        );
+                        pending.fire(cx.editor, serde_json::Value::String(item.clone()));
                     })
                     .with_title("Plugin");
+                let picker = if prompt.is_empty() {
+                    picker
+                } else {
+                    picker.with_prompt(prompt)
+                };
                 self.compositor.push(Box::new(overlaid(
                     picker,
                     self.editor.config().fullscreen_overlay,
@@ -1000,9 +1554,14 @@ impl Application {
                 self.render().await;
             }
             EditorEvent::LanguageServerMessage((id, call)) => {
+                self.lsp_redraw = LspRedraw::Now;
                 self.handle_language_server_message(call, id).await;
-                // limit render calls for fast language server messages
-                helix_event::request_redraw();
+                match self.lsp_redraw {
+                    // (frames are limited to ~30 a second for a flood of messages)
+                    LspRedraw::Now => helix_event::request_redraw(),
+                    LspRedraw::Later => self.redraw_later(),
+                    LspRedraw::Never => (),
+                }
             }
             EditorEvent::DebuggerEvent((id, payload)) => {
                 let needs_render = self.editor.handle_debugger_message(id, payload).await;
@@ -1121,21 +1680,65 @@ impl Application {
             event if event.is_escape() => false,
             event => {
                 let event: helix_view::input::Event = event.into();
+                // A `key_pre` handler returning `false` drops the key.
                 if let helix_view::input::Event::Key(key) = &event {
-                    if let Ok(mut events) = PENDING_PLUGIN_EVENTS.lock() {
-                        events.push(PluginEvent {
+                    if self.plugin_manager.is_enabled()
+                        && EventType::OnKeyPre.is_subscribed()
+                        && !self.plugin_manager.run_hook(
+                            cx.editor,
+                            PluginEvent::with_fields(
+                                EventType::OnKeyPre,
+                                vec![
+                                    ("key", key.to_string().into()),
+                                    (
+                                        "mode",
+                                        format!("{:?}", cx.editor.mode())
+                                            .to_ascii_lowercase()
+                                            .into(),
+                                    ),
+                                ],
+                            ),
+                        )
+                    {
+                        // (what the handlers did is drawn)
+                        if !self.editor.should_close() {
+                            self.render().await;
+                        }
+                        return;
+                    }
+                }
+                if self.plugin_manager.is_enabled() {
+                    match &event {
+                        helix_view::input::Event::Key(key) => plugin_events::queue(PluginEvent {
                             event_type: EventType::OnKeyPress,
                             data: EventData::KeyPress {
                                 key: key.to_string(),
                             },
-                        });
+                        }),
+                        helix_view::input::Event::Mouse(mouse) => {
+                            if let Some(event) = plugin_events::mouse_event(mouse) {
+                                plugin_events::queue(event);
+                            }
+                        }
+                        helix_view::input::Event::Paste(text) => plugin_events::queue_fields(
+                            EventType::OnPaste,
+                            vec![("text", text.as_str().into())],
+                        ),
+                        helix_view::input::Event::FocusGained => {
+                            plugin_events::queue_fields(EventType::OnFocusGained, Vec::new())
+                        }
+                        helix_view::input::Event::FocusLost => {
+                            plugin_events::queue_fields(EventType::OnFocusLost, Vec::new())
+                        }
+                        _ => {}
                     }
                 }
                 if matches!(event, helix_view::input::Event::Mouse(_)) {
                     // Components over a resize handle ask for another shape.
                     cx.editor.pointer_shape = helix_view::editor::PointerShape::Default;
                 }
-                self.compositor.handle_event(&event, &mut cx)
+                let consumed = self.compositor.handle_event(&event, &mut cx);
+                needs_frame(&event, consumed)
             }
         };
 
@@ -1158,6 +1761,27 @@ impl Application {
         if backend.set_pointer_shape(shape.name()).is_ok() {
             let _ = backend.flush();
         }
+    }
+
+    /// A frame in [`LspRedraw::LATER`], for all the messages that come meanwhile.
+    fn redraw_later(&self) {
+        use std::sync::atomic::Ordering;
+        if self.lsp_redraw_later.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Arc::clone(&self.lsp_redraw_later);
+        let redraw = helix_event::redraw_requester();
+        tokio::spawn(async move {
+            tokio::time::sleep(LspRedraw::LATER).await;
+            pending.store(false, Ordering::Release);
+            redraw();
+        });
+    }
+
+    /// What the last language server message handled changes on screen.
+    #[cfg(feature = "integration")]
+    pub fn lsp_redraw(&self) -> LspRedraw {
+        self.lsp_redraw
     }
 
     pub async fn handle_language_server_message(
@@ -1185,6 +1809,7 @@ impl Application {
                     Ok(notification) => notification,
                     Err(helix_lsp::Error::Unhandled) => {
                         info!("Ignoring Unhandled notification from Language Server");
+                        self.lsp_redraw = LspRedraw::Never;
                         return;
                     }
                     Err(err) => {
@@ -1192,6 +1817,7 @@ impl Application {
                             "Ignoring unknown notification from Language Server: {}",
                             err
                         );
+                        self.lsp_redraw = LspRedraw::Never;
                         return;
                     }
                 };
@@ -1229,6 +1855,11 @@ impl Application {
                             server_id,
                             identifier: None,
                         };
+                        // The diagnostics of a file not in a window (rust-analyzer sends them
+                        // for the whole workspace) only change counts and pickers.
+                        if !self.shown_in_a_window(&uri) {
+                            self.lsp_redraw = LspRedraw::Later;
+                        }
                         self.editor.handle_lsp_diagnostics(
                             &provider,
                             uri,
@@ -1241,15 +1872,19 @@ impl Application {
                     }
                     Notification::LogMessage(params) => {
                         log::debug!("window/logMessage: {:?}", params);
+                        // only logged, unless shown below
+                        self.lsp_redraw = LspRedraw::Never;
 
                         // Also show as notification if enabled
                         if self.config.load().editor.lsp.display_messages {
                             match params.typ {
                                 lsp::MessageType::ERROR => {
                                     self.editor.notify_error(params.message);
+                                    self.lsp_redraw = LspRedraw::Now;
                                 }
                                 lsp::MessageType::WARNING => {
                                     self.editor.notify_warning(params.message);
+                                    self.lsp_redraw = LspRedraw::Now;
                                 }
                                 // Skip info messages to reduce noise from background operations
                                 _ => {}
@@ -1280,7 +1915,13 @@ impl Application {
                                 message,
                                 percentage,
                                 ..
-                            }) => (None, message, percentage),
+                            }) => {
+                                // How far the work is: the spinner turns and the message (if
+                                // shown) changes, a few times a second at most, not with every
+                                // report (an indexing server sends hundreds).
+                                self.lsp_redraw = LspRedraw::Later;
+                                (None, message, percentage)
+                            }
                             lsp::WorkDoneProgress::End(lsp::WorkDoneProgressEnd { message }) => {
                                 if message.is_some() {
                                     (None, message, &None)
@@ -1346,6 +1987,7 @@ impl Application {
                     }
                     Notification::ProgressMessage(_params) => {
                         // do nothing
+                        self.lsp_redraw = LspRedraw::Never;
                     }
                     Notification::Exit => {
                         let status =
@@ -1542,6 +2184,14 @@ impl Application {
 
                         Ok(serde_json::Value::Null)
                     }
+                    Ok(MethodCall::CodeLensRefresh) => {
+                        let server_id = language_server!().id();
+                        handlers::code_lenses::refresh_for_language_server(
+                            &mut self.editor,
+                            server_id,
+                        );
+                        Ok(serde_json::Value::Null)
+                    }
                     Ok(MethodCall::ShowMessageRequest(params)) => {
                         if let Some(actions) = params.actions.filter(|a| !a.is_empty()) {
                             let id = id.clone();
@@ -1590,6 +2240,20 @@ impl Application {
             }
             Call::Invalid { id } => log::error!("LSP invalid method call id={:?}", id),
         }
+    }
+
+    /// Whether the file of `uri` is open in a window.
+    fn shown_in_a_window(&self, uri: &helix_core::Uri) -> bool {
+        let Some(path) = uri.as_path() else {
+            return true;
+        };
+        let Some(doc) = self.editor.document_by_path(path) else {
+            return false;
+        };
+        self.editor
+            .tree
+            .views()
+            .any(|(view, _)| view.doc == doc.id())
     }
 
     fn handle_show_message(&mut self, message_type: lsp::MessageType, message: String) {
@@ -1743,11 +2407,250 @@ impl Application {
         Ok(self.editor.exit_code)
     }
 
+    /// The foreground color of a cell of the (test) terminal.
+    #[cfg(feature = "integration")]
+    pub fn rendered_fg(&self, x: u16, y: u16) -> helix_view::graphics::Color {
+        self.terminal.backend().buffer()[(x, y)].fg
+    }
+
+    /// The text currently shown on the (test) terminal, one string per row.
+    #[cfg(feature = "integration")]
+    pub fn rendered_rows(&self) -> Vec<String> {
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// What was written to the (test) terminal with `write_raw` (graphics protocol images): the
+    /// cell and the bytes.
+    #[cfg(feature = "integration")]
+    pub fn raw_output(&self) -> &[(u16, u16, Vec<u8>)] {
+        &self.terminal.backend().raw
+    }
+
+    /// The secondary cursors (kitty's multiple cursors protocol) sent to the (test) terminal,
+    /// one list per change.
+    #[cfg(feature = "integration")]
+    pub fn sent_secondary_cursors(&self) -> &[Vec<(u16, u16)>] {
+        &self.terminal.backend().multiple_cursors
+    }
+
+    /// The window title of the (test) terminal, and the titles saved on its title stack.
+    #[cfg(feature = "integration")]
+    pub fn terminal_title(&self) -> (&str, &[String]) {
+        let backend = self.terminal.backend();
+        (&backend.title, &backend.title_stack)
+    }
+
+    /// The frames drawn on the (test) terminal so far: what something costs that draws the
+    /// editor again (an animation, a timer).
+    #[cfg(feature = "integration")]
+    pub fn frames_drawn(&self) -> usize {
+        self.terminal.backend().frames
+    }
+
+    /// The window titles sent to the (test) terminal, one per change.
+    #[cfg(feature = "integration")]
+    pub fn titles_set(&self) -> &[String] {
+        &self.terminal.backend().titles_set
+    }
+
+    /// Gives the (test) terminal back as on exit or when suspended (`Ctrl-z`), and claims it
+    /// again with a frame, as when resumed.
+    #[cfg(feature = "integration")]
+    pub async fn suspend_and_resume(&mut self, resume: bool) -> std::io::Result<()> {
+        self.restore_term()?;
+        if resume {
+            self.terminal.claim()?;
+            self.render().await;
+        }
+        Ok(())
+    }
+
+    /// Forgets what the editor kept from the frames before (the highlights of the lines in
+    /// view), and draws a frame without it.
+    #[cfg(feature = "integration")]
+    pub async fn render_without_caches(&mut self) {
+        if let Some(editor_view) = self.compositor.find::<ui::EditorView>() {
+            editor_view.forget_render_caches();
+        }
+        self.render().await;
+    }
+
+    /// The cells of the last frame drawn to the (test) terminal.
+    #[cfg(feature = "integration")]
+    pub fn rendered_cells(&self) -> Vec<tui::buffer::Cell> {
+        self.terminal.backend().buffer().content.clone()
+    }
+
+    /// A cell of the last frame drawn to the (test) terminal.
+    #[cfg(feature = "integration")]
+    pub fn rendered_cell(&self, x: u16, y: u16) -> &tui::buffer::Cell {
+        &self.terminal.backend().buffer()[(x, y)]
+    }
+
+    /// Resizes the (test) terminal as a terminal resize event would, then draws a frame.
+    #[cfg(feature = "integration")]
+    pub async fn resize_terminal(&mut self, width: u16, height: u16) {
+        self.terminal.backend_mut().resize(width, height);
+        let area = Rect::new(0, 0, width, height);
+        self.terminal
+            .resize(area)
+            .expect("Unable to resize the test terminal");
+        self.compositor.resize(area);
+        let mut cx = crate::compositor::Context {
+            editor: &mut self.editor,
+            jobs: &mut self.jobs,
+            scroll: None,
+            plugin_manager: Some(self.plugin_manager.clone()),
+        };
+        self.compositor
+            .handle_event(&Event::Resize(width, height), &mut cx);
+        self.render().await;
+    }
+
+    /// Sets the pixel size of a cell reported by the (test) terminal.
+    #[cfg(feature = "integration")]
+    pub fn set_cell_size(&mut self, size: Option<(u16, u16)>) {
+        self.terminal.backend_mut().cell_size = size;
+    }
+
+    /// Sets whether the (test) terminal answers that it has the kitty graphics protocol.
+    #[cfg(feature = "integration")]
+    pub fn set_kitty_graphics(&mut self, supported: bool) {
+        self.terminal.backend_mut().kitty_graphics = supported;
+    }
+
+    /// Listens for `hx --remote` on `path`, and tells the programs Helix starts where
+    /// (`HELIX_LISTEN`).
+    #[cfg(unix)]
+    pub fn listen(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let server = crate::remote::listen(path)?;
+        std::env::set_var(crate::remote::ENV_VAR, server.path());
+        self.remote = Some(server);
+        Ok(())
+    }
+
+    /// The socket `hx --remote` reaches this Helix on, if it listens.
+    pub fn remote_socket(&self) -> Option<&std::path::Path> {
+        #[cfg(unix)]
+        return self.remote.as_ref().map(|server| server.path());
+        #[cfg(not(unix))]
+        return None;
+    }
+
+    /// Does what `hx --remote` asked, and answers.
+    fn handle_remote(&mut self, incoming: crate::remote::Incoming) {
+        use crate::remote::{Request, Response};
+        let response = match incoming.request {
+            Request::Ping => Response::ok("pong"),
+            Request::Open { files, how } => self.remote_open(files, how),
+            Request::Command { line } => {
+                let mut cx = crate::compositor::Context {
+                    editor: &mut self.editor,
+                    jobs: &mut self.jobs,
+                    scroll: None,
+                    plugin_manager: Some(self.plugin_manager.clone()),
+                };
+                match crate::commands::typed::execute_command_line(
+                    &mut cx,
+                    &line,
+                    crate::ui::PromptEvent::Validate,
+                ) {
+                    Ok(()) => Response::ok(
+                        self.editor
+                            .get_status()
+                            .filter(|(_, severity)| **severity != Severity::Error)
+                            .map(|(message, _)| message.to_string())
+                            .unwrap_or_default(),
+                    ),
+                    Err(err) => {
+                        self.editor.set_error(err.to_string());
+                        Response::error(err.to_string())
+                    }
+                }
+            }
+        };
+        let _ = incoming.reply.send(response);
+    }
+
+    /// Opens files for `hx --remote`, at the positions given.
+    fn remote_open(
+        &mut self,
+        files: Vec<(PathBuf, Vec<(usize, usize)>)>,
+        how: crate::remote::OpenHow,
+    ) -> crate::remote::Response {
+        use crate::remote::{OpenHow, Response};
+        let action = match how {
+            OpenHow::Replace => helix_view::editor::Action::Replace,
+            OpenHow::VerticalSplit => helix_view::editor::Action::VerticalSplit,
+            OpenHow::HorizontalSplit => helix_view::editor::Action::HorizontalSplit,
+        };
+        let mut opened = Vec::new();
+        let mut errors = Vec::new();
+        for (path, positions) in files {
+            if path.is_dir() {
+                errors.push(format!("{} is a folder", path.display()));
+                continue;
+            }
+            match self.editor.open(&path, action) {
+                Ok(doc_id) => {
+                    if !positions.is_empty() {
+                        let view_id = self.editor.tree.focus;
+                        let doc = doc_mut!(self.editor, &doc_id);
+                        let selection = positions
+                            .into_iter()
+                            .map(|(row, col)| {
+                                Range::point(pos_at_coords(
+                                    doc.text().slice(..),
+                                    helix_core::Position::new(row, col),
+                                    true,
+                                ))
+                            })
+                            .collect();
+                        doc.set_selection(view_id, selection);
+                    }
+                    let (view, doc) = current!(self.editor);
+                    align_view(doc, view, Align::Center);
+                    opened.push(path);
+                }
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        // the keyboard goes to the file opened, not a panel
+        if !opened.is_empty() {
+            self.editor.explorer_panel.focused = false;
+        }
+        let message = match opened.as_slice() {
+            [] => String::new(),
+            [one] => format!("Opened {}", one.display()),
+            many => format!("Opened {} files", many.len()),
+        };
+        if errors.is_empty() {
+            self.editor.set_status(message.clone());
+            Response::ok(message)
+        } else {
+            let error = errors.join("; ");
+            self.editor.set_error(error.clone());
+            Response::error(error)
+        }
+    }
+
     pub async fn close(&mut self) -> Vec<anyhow::Error> {
         // [NOTE] we intentionally do not return early for errors because we
         //        want to try to run as much cleanup as we can, regardless of
         //        errors along the way
         let mut errs = Vec::new();
+
+        // Plugins hear of it first: what they save is still written below.
+        self.fire_plugin_event_now(PluginEvent::with_fields(EventType::OnExit, Vec::new()));
 
         if let Err(err) = self
             .jobs
@@ -1765,6 +2668,13 @@ impl Application {
 
         self.editor.close_language_servers(None).await;
 
+        // Where the cursor was last in the files still open (`:q` closed none of them when
+        // Helix was stopped by a signal).
+        self.editor.note_last_positions();
+
+        // The recent files noted and not yet written (a tiny file).
+        self.editor.flush_recent_files();
+
         errs
     }
 }
@@ -1774,4 +2684,57 @@ impl ui::menu::Item for lsp::MessageActionItem {
     fn format(&self, _data: &Self::Data) -> tui::widgets::Row<'_> {
         self.title.as_str().into()
     }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::needs_frame;
+    use helix_view::input::{Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+    use helix_view::keyboard::KeyModifiers;
+
+    fn mouse(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn plain_mouse_moves_draw_no_frame() {
+        let moved: bool = needs_frame(&mouse(MouseEventKind::Moved), true);
+        assert!(!moved);
+        // what changes things still draws, when consumed
+        let click: bool = needs_frame(&mouse(MouseEventKind::Down(MouseButton::Left)), true);
+        assert!(click);
+        let drag: bool = needs_frame(&mouse(MouseEventKind::Drag(MouseButton::Left)), true);
+        assert!(drag);
+        let scroll: bool = needs_frame(&mouse(MouseEventKind::ScrollDown), true);
+        assert!(scroll);
+        let key: bool = needs_frame(&Event::Key("j".parse::<KeyEvent>().unwrap()), true);
+        assert!(key);
+        // ignored by every layer: nothing to draw
+        let ignored: bool = needs_frame(&mouse(MouseEventKind::Down(MouseButton::Left)), false);
+        assert!(!ignored);
+    }
+}
+
+/// What a message of a language server changes on screen, and so when it is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspRedraw {
+    /// Something in view (the diagnostics of a file in a window, a message, an edit): with the
+    /// next frame.
+    Now,
+    /// Only what is not in view, or only how far some work is (the spinner, the status of a
+    /// server indexing): with a frame in [`Self::LATER`], shared by all the messages that come
+    /// meanwhile, instead of a frame for each of them.
+    Later,
+    /// Nothing on screen (a log message): no frame.
+    Never,
+}
+
+impl LspRedraw {
+    /// How long [`Self::Later`] waits: about the spinner's pace.
+    pub const LATER: std::time::Duration = std::time::Duration::from_millis(100);
 }

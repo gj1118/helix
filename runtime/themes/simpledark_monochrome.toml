@@ -1,0 +1,6 @@
+inherits ="simpledark"
+
+"string" = "gray-6"
+"string.regexp" = "gray-7"
+"string.special" = "gray-8"
+

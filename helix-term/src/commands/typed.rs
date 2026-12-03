@@ -9,20 +9,20 @@ use super::*;
 use helix_core::command_line::{Args, Flag, Signature, Token, TokenKind};
 use helix_core::fuzzy::fuzzy_match;
 use helix_core::indent::MAX_INDENT;
-use helix_core::syntax::Loader;
+use helix_core::syntax::{CapturedNode, Loader};
 use helix_core::text_folding;
 use helix_core::{line_ending, SmartString};
 use helix_plugin::PluginManager;
 use helix_stdx::path::home_dir;
 use helix_view::document::{read_to_string, DEFAULT_LANGUAGE_NAME};
-use helix_view::editor::{CloseError, ConfigEvent};
+use helix_view::editor::{CloseError, ConfigEvent, PendingQuit};
 use helix_view::expansion;
 use helix_view::handlers::BlameEvent;
 use helix_view::persistence;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use ui::completers::{self, Completer};
+use ui::completers::{self, Completer, CompletionResult};
 
 #[derive(Clone)]
 pub struct TypableCommand {
@@ -91,8 +91,13 @@ fn exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
             },
         )?;
     }
-    cx.block_try_flush_writes()?;
-    quit(cx, Args::default(), event)
+    quit_after_saves(
+        cx,
+        PendingQuit::View {
+            view: view!(cx.editor).id,
+            force: false,
+        },
+    )
 }
 
 fn force_exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -111,8 +116,45 @@ fn force_exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
             },
         )?;
     }
-    cx.block_try_flush_writes()?;
-    quit(cx, Args::default(), event)
+    quit_after_saves(
+        cx,
+        PendingQuit::View {
+            view: view!(cx.editor).id,
+            force: false,
+        },
+    )
+}
+
+/// Quits once the saves that were just started have finished. The editor stays
+/// responsive meanwhile, and a failed save cancels the quit (see `PendingQuit`).
+fn quit_after_saves(cx: &mut compositor::Context, pending: PendingQuit) -> anyhow::Result<()> {
+    if cx.jobs.wait_futures.is_empty() && cx.editor.write_count == 0 {
+        return run_pending_quit(cx, pending);
+    }
+    cx.editor.pending_quit = Some(pending);
+    cx.editor.set_status("Saving, quitting when done");
+    Ok(())
+}
+
+/// Carries out a quit that was waiting for saves, see [`quit_after_saves`].
+pub(crate) fn run_pending_quit(
+    cx: &mut compositor::Context,
+    pending: PendingQuit,
+) -> anyhow::Result<()> {
+    match pending {
+        PendingQuit::View { view, force } => {
+            if !cx.editor.tree.contains(view) {
+                return Ok(());
+            }
+            // last view and we have unsaved changes
+            if !force && cx.editor.tree.views().count() == 1 {
+                buffers_remaining_impl(cx.editor)?;
+            }
+            cx.editor.close(view);
+            Ok(())
+        }
+        PendingQuit::All { force } => quit_all_impl(cx, force),
+    }
 }
 
 fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -154,6 +196,11 @@ fn open(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
 
 fn open_impl(cx: &mut compositor::Context, args: Args, action: Action) -> anyhow::Result<()> {
     for arg in args {
+        // `:open https://...`: the page in a buffer of its own
+        if super::url_buffer::is_url(&arg) {
+            super::url_buffer::open(cx.editor, cx.jobs, arg.to_string(), action);
+            continue;
+        }
         let (path, pos) = crate::args::parse_file(&arg);
         let path = helix_stdx::path::expand_tilde(path);
         // If the path is a directory, open a file picker on that directory and update the status
@@ -162,7 +209,8 @@ fn open_impl(cx: &mut compositor::Context, args: Args, action: Action) -> anyhow
             let callback = async move {
                 let call: job::Callback = job::Callback::EditorCompositor(Box::new(
                     move |editor: &mut Editor, compositor: &mut Compositor| {
-                        let picker = ui::file_picker(editor, path.into_owned());
+                        let picker =
+                            ui::file_picker(editor, path.into_owned()).with_default_action(action);
                         compositor.push(Box::new(overlaid(
                             picker,
                             editor.config().fullscreen_overlay,
@@ -220,6 +268,190 @@ fn buffer_close_by_ids_impl(
         );
     }
 
+    Ok(())
+}
+
+// --- side-by-side diffs ---------------------------------------------------------
+
+fn diff_command(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let expand =
+        |arg: &str| helix_stdx::path::canonicalize(helix_stdx::path::expand_tilde(Path::new(arg)));
+    let old = expand(&args[0]);
+    match args.get(1) {
+        Some(new) => crate::commands::diff::diff_files(cx.editor, &old, &expand(new)),
+        None => {
+            let right = view!(cx.editor).doc;
+            let text = std::fs::read_to_string(&old)
+                .with_context(|| format!("cannot read {}", old.display()))?;
+            cx.editor.open_diff(
+                helix_view::diff_view::OldVersion {
+                    text: text.into(),
+                    title: format!("{} (old)", old.display()),
+                    syntax_path: Some(old.clone()),
+                },
+                right,
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The buffer named (or with the path) `arg`.
+fn buffer_named(editor: &Editor, arg: &str) -> anyhow::Result<DocumentId> {
+    let path = Path::new(arg);
+    editor
+        .documents()
+        .find(|doc| {
+            doc.path().is_some_and(|p| p == path)
+                || doc.relative_path().is_some_and(|p| p == path)
+                || doc.display_name() == arg
+        })
+        .map(|doc| doc.id())
+        .ok_or_else(|| anyhow!("no buffer {arg:?}"))
+}
+
+fn diff_buffers_command(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let left = buffer_named(cx.editor, &args[0])?;
+    let right = match args.get(1) {
+        Some(arg) => buffer_named(cx.editor, arg)?,
+        None => view!(cx.editor).doc,
+    };
+    if left == right {
+        bail!("a buffer against itself has no differences");
+    }
+    crate::commands::diff::diff_buffers(cx.editor, left, right)
+}
+
+fn diff_git_command(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let doc = doc!(cx.editor);
+    let right = doc.id();
+    let path = doc
+        .path()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow!("the buffer has no file to compare with git"))?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    // viewing doesn't need trust: without it, read in-process, and no staging
+    let trusted = crate::commands::diff::trusted(cx.editor, &dir);
+    let rev = args.first().map(|rev| rev.to_string());
+    cx.jobs.callback(async move {
+        let (old, git) = crate::commands::diff::git_version(&path, rev.as_deref(), trusted).await?;
+        let call: job::Callback = job::Callback::Editor(Box::new(move |editor: &mut Editor| {
+            if editor.document(right).is_some() {
+                editor.open_diff(old, right);
+                if let Some(git) = git {
+                    editor.set_diff_git(editor.tree.focus, git);
+                }
+            }
+        }));
+        Ok(call)
+    });
+    Ok(())
+}
+
+fn diff_review_command(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    // the working directory, as the changed files picker (`Space g`); or the repository of
+    // the current file when it is elsewhere
+    let cwd = helix_stdx::env::current_working_dir();
+    let dir = match doc!(cx.editor).path().and_then(|path| path.parent()) {
+        Some(parent) if !parent.starts_with(&cwd) => parent.to_path_buf(),
+        _ => cwd,
+    };
+    // viewing doesn't need trust: without it, read in-process, and no staging
+    let trusted = crate::commands::diff::trusted(cx.editor, &dir);
+    let rev = args.first().map(|rev| rev.to_string());
+    cx.jobs.callback(async move {
+        let outside = !dir.starts_with(helix_stdx::env::current_working_dir());
+        let dir = if !outside {
+            dir
+        } else if trusted {
+            crate::commands::git::repo_root(&dir).await.unwrap_or(dir)
+        } else {
+            // the repository found without running git
+            helix_loader::find_workspace_in(&dir).0
+        };
+        let files = crate::commands::diff::review_files(&dir, rev.as_deref(), trusted).await?;
+        if files.is_empty() {
+            let call: job::Callback =
+                job::Callback::Editor(Box::new(move |editor: &mut Editor| {
+                    editor.set_status(match &rev {
+                        Some(rev) => format!("No files changed since {rev}"),
+                        None => "No changed files".to_string(),
+                    })
+                }));
+            return Ok(call);
+        }
+        crate::commands::diff::review_file(files, 0, helix_view::editor::Action::Replace, trusted)
+            .await
+    });
+    Ok(())
+}
+
+fn diff_commit_command(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let dir = crate::commands::diff::doc_dir(cx.editor);
+    crate::commands::diff::start_commit(cx.editor, cx.jobs, dir, args.has_flag("amend"));
+    Ok(())
+}
+
+fn diff_merge_command(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let path = crate::commands::merge::current_path(cx.editor)?;
+    crate::commands::merge::open_merge(cx.editor, cx.jobs, path);
+    Ok(())
+}
+
+fn diff_close_command(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let view = view!(cx.editor).id;
+    if !cx.editor.close_diff(view) {
+        bail!("not in a diff");
+    }
     Ok(())
 }
 
@@ -430,11 +662,7 @@ fn write_impl(
     let tail = (auto_format || run_code_actions).then(|| {
         let path = path.clone();
         let callback = Callback::Followup(Box::new(move |editor| {
-            // The document could have been closed mid-chain
-            if !editor.documents.contains_key(&doc_id) {
-                return None;
-            }
-            let doc = doc!(editor, &doc_id);
+            let doc = editor.documents.get(&doc_id)?;
             let fmt_job = auto_format
                 .then(|| doc.auto_format(editor))
                 .flatten()
@@ -806,8 +1034,13 @@ fn write_quit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
     )?;
-    cx.block_try_flush_writes()?;
-    quit(cx, Args::default(), event)
+    quit_after_saves(
+        cx,
+        PendingQuit::View {
+            view: view!(cx.editor).id,
+            force: false,
+        },
+    )
 }
 
 fn force_write_quit(
@@ -828,8 +1061,13 @@ fn force_write_quit(
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
     )?;
-    cx.block_try_flush_writes()?;
-    force_quit(cx, Args::default(), event)
+    quit_after_saves(
+        cx,
+        PendingQuit::View {
+            view: view!(cx.editor).id,
+            force: true,
+        },
+    )
 }
 
 /// Results in an error if there are modified buffers remaining and sets editor
@@ -934,11 +1172,7 @@ pub fn write_all_impl(
         // built when there is pre-save work; otherwise a synchronous save below.
         let tail = (auto_format || run_code_actions).then(|| {
             let callback: job::Callback = Callback::Followup(Box::new(move |editor| {
-                // The document could have been closed mid-chain
-                if !editor.documents.contains_key(&doc_id) {
-                    return None;
-                }
-                let doc = doc!(editor, &doc_id);
+                let doc = editor.documents.get(&doc_id)?;
                 let fmt_job = auto_format
                     .then(|| doc.auto_format(editor))
                     .flatten()
@@ -1035,7 +1269,7 @@ fn write_all_quit(
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
     )?;
-    quit_all_impl(cx, false)
+    quit_after_saves(cx, PendingQuit::All { force: false })
 }
 
 fn force_write_all_quit(
@@ -1055,7 +1289,7 @@ fn force_write_all_quit(
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
     );
-    quit_all_impl(cx, true)
+    quit_after_saves(cx, PendingQuit::All { force: true })
 }
 
 fn quit_all_impl(cx: &mut compositor::Context, force: bool) -> anyhow::Result<()> {
@@ -1064,8 +1298,13 @@ fn quit_all_impl(cx: &mut compositor::Context, force: bool) -> anyhow::Result<()
         buffers_remaining_impl(cx.editor)?;
     }
 
-    // close all views
-    let views: Vec<_> = cx.editor.tree.views().map(|(view, _)| view.id).collect();
+    // close all views, of every tab page
+    let views: Vec<_> = cx
+        .editor
+        .tree
+        .all_views()
+        .map(|(view, _)| view.id)
+        .collect();
     for view_id in views {
         cx.editor.close(view_id);
     }
@@ -1103,8 +1342,10 @@ fn cquit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow
         .and_then(|code| code.parse::<i32>().ok())
         .unwrap_or(1);
 
+    // Set the code after quitting, otherwise a failed :cq can make :q! fail with the wrong exit code
+    quit_all_impl(cx, false)?;
     cx.editor.exit_code = exit_code;
-    quit_all_impl(cx, false)
+    Ok(())
 }
 
 fn force_cquit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -1507,6 +1748,59 @@ fn get_character_info(
 }
 
 /// Reload the [`Document`] from its source file.
+fn blame(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let (view, doc) = current_ref!(cx.editor);
+    let (id, line) = (doc.id(), doc.cursor_line(view.id) as u32);
+    super::blame_line_impl(cx.editor, id, line, true);
+    Ok(())
+}
+
+fn file_history(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    super::git_history::git_file_history(cx.editor, cx.jobs);
+    Ok(())
+}
+
+fn git_history(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    super::git_history::git_history(cx.editor, cx.jobs);
+    Ok(())
+}
+
+fn restore_change(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    match super::restore_change_impl(cx.editor) {
+        Ok(0) => cx.editor.set_status("No changes under the selections"),
+        Ok(count) => cx.editor.set_status(format!(
+            "Restored {count} change{} from HEAD",
+            if count == 1 { "" } else { "s" }
+        )),
+        Err(err) => bail!(err),
+    }
+    Ok(())
+}
+
 fn reload(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
@@ -1536,11 +1830,15 @@ fn reload(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyh
                     path: path.to_path_buf(),
                     doc_id,
                     line: None,
+                    popup: false,
                 },
             );
         }
     }
     doc.is_blame_potentially_out_of_date = true;
+
+    // `:reload` also re-reads the explorer tree so files changed on disk show up.
+    crate::commands::explorer_refresh_if_visible(cx.editor, cx.jobs);
 
     Ok(())
 }
@@ -1553,13 +1851,23 @@ pub fn reload_all(
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    reload_documents(cx, |_| true)
+}
 
+/// Reloads the documents `keep` accepts from disk (all of them for `:reload-all`; only
+/// the unmodified, externally changed ones for auto-reload, so unsaved edits are never
+/// thrown away).
+pub fn reload_documents(
+    cx: &mut compositor::Context,
+    keep: impl Fn(&Document) -> bool,
+) -> anyhow::Result<()> {
     let scrolloff = cx.editor.config().scrolloff;
     let view_id = view!(cx.editor).id;
 
     let docs_view_ids: Vec<(DocumentId, Vec<ViewId>)> = cx
         .editor
         .documents_mut()
+        .filter(|doc| keep(doc))
         .map(|doc| {
             let mut view_ids: Vec<_> = doc.selections().keys().cloned().collect();
 
@@ -1579,9 +1887,6 @@ pub fn reload_all(
 
         // Every doc is guaranteed to have at least 1 view at this point.
         let view = view_mut!(cx.editor, view_ids[0]);
-
-        // Ensure that the view is synced with the document's history.
-        view.sync_changes(doc);
 
         // Per-document trust: each doc's workspace may differ.
         let trust_full = cx
@@ -1607,13 +1912,6 @@ pub fn reload_all(
         for view_id in view_ids {
             let view = view_mut!(cx.editor, view_id);
             if view.doc.eq(&doc_id) {
-                // Reloading commits the diff against disk through the first view
-                // only (above). Any other view onto this document is left
-                // pointing at the pre-reload revision, so sync it now; otherwise
-                // its jumplist entries keep referencing the old (e.g. larger)
-                // text and a later commit panics when mapping them through a
-                // changeset whose pre-image no longer contains them.
-                view.sync_changes(doc);
                 view.ensure_cursor_in_view(doc, scrolloff);
             }
         }
@@ -1626,12 +1924,16 @@ pub fn reload_all(
                         path: path.to_path_buf(),
                         doc_id,
                         line: None,
+                        popup: false,
                     },
                 );
             }
         }
         doc.is_blame_potentially_out_of_date = true;
     }
+
+    // Also re-read the explorer tree so files changed on disk show up.
+    crate::commands::explorer_refresh_if_visible(cx.editor, cx.jobs);
 
     Ok(())
 }
@@ -1871,17 +2173,29 @@ fn lsp_stop(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> any
         valid
     };
 
+    let mut stopped = Vec::new();
     for ls_name in &language_servers {
         cx.editor.language_servers.stop(ls_name);
 
         for doc in cx.editor.documents_mut() {
             if let Some(client) = doc.remove_language_server_by_name(ls_name) {
                 doc.clear_diagnostics_for_language_server(client.id());
-                doc.reset_all_inlay_hints();
-                doc.inlay_hints_oudated = true;
-                doc.clear_document_symbols();
+                doc.clear_language_server_data();
+                if !stopped.contains(&client.id()) {
+                    stopped.push(client.id());
+                }
             }
         }
+    }
+
+    // The stopped servers left the registry, so their exit notification is dropped and the
+    // handlers never hear of it: tell them, so documents served by other language servers too
+    // ask those again for what was just cleared.
+    for server_id in stopped {
+        helix_event::dispatch(helix_view::events::LanguageServerExited {
+            editor: cx.editor,
+            server_id,
+        });
     }
 
     Ok(())
@@ -2091,20 +2405,45 @@ fn debug_eval(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
         return Ok(());
     }
 
-    if let Some(debugger) = cx.editor.debug_adapters.get_active_client() {
-        let (frame, thread_id) = match (debugger.active_frame, debugger.thread_id) {
-            (Some(frame), Some(thread_id)) => (frame, thread_id),
-            _ => {
-                bail!("Cannot find current stack frame to access variables")
-            }
-        };
+    let Some(debugger) = cx.editor.debug_adapters.get_active_client() else {
+        bail!("No debug session")
+    };
+    let (frame, thread_id) = match (debugger.active_frame, debugger.thread_id) {
+        (Some(frame), Some(thread_id)) => (frame, thread_id),
+        _ => {
+            bail!("Cannot find current stack frame to access variables")
+        }
+    };
+    let frame_id = debugger
+        .stack_frames
+        .get(&thread_id)
+        .and_then(|frames| frames.get(frame))
+        .map(|frame| frame.id)
+        .context("Cannot find current stack frame to access variables")?;
 
-        // TODO: support no frame_id
-
-        let frame_id = debugger.stack_frames[&thread_id][frame].id;
-        let response = helix_lsp::block_on(debugger.eval(args.join(" "), Some(frame_id)))?;
-        cx.editor.set_status(response.result);
-    }
+    let expression = args.join(" ");
+    let call = debugger.eval_future(expression.clone(), Some(frame_id));
+    cx.jobs.callback(async move {
+        let response = call.await?;
+        Ok(Callback::EditorCompositor(Box::new(
+            move |editor: &mut Editor, _: &mut Compositor| {
+                let mut status = format!("{expression} = {}", response.result);
+                if let Some(ty) = &response.ty {
+                    status.push_str(&format!(" ({ty})"));
+                }
+                editor.set_status(status);
+                // A result with children opens in the variable browser.
+                if response.variables_reference > 0 {
+                    super::dap_variables::open_result(
+                        editor,
+                        response.variables_reference,
+                        response.named_variables.unwrap_or(0),
+                        response.indexed_variables.unwrap_or(0),
+                    );
+                }
+            },
+        )))
+    });
     Ok(())
 }
 
@@ -2159,19 +2498,29 @@ fn abort_goto_line_number_preview(cx: &mut compositor::Context) {
         let scrolloff = cx.editor.config().scrolloff;
 
         let (view, doc) = current!(cx.editor);
-        doc.set_selection(view.id, last_selection);
-        view.ensure_cursor_in_view(doc, scrolloff);
+        // The selection was noted for the text of then: one past the end of the text of now
+        // (another buffer in the window since, or a shorter text) is left aside.
+        let len = doc.text().len_chars();
+        if last_selection
+            .ranges()
+            .iter()
+            .all(|range| range.to() <= len)
+        {
+            doc.set_selection(view.id, last_selection);
+            view.ensure_cursor_in_view(doc, scrolloff);
+        }
     }
 }
 
 fn update_goto_line_number_preview(cx: &mut compositor::Context, args: Args) -> anyhow::Result<()> {
+    // (before the selection is noted: `:goto x` previews nothing, and has nothing to put back)
+    let line = args[0].parse::<usize>()?;
     cx.editor.last_selection.get_or_insert_with(|| {
         let (view, doc) = current!(cx.editor);
         doc.selection(view.id).clone()
     });
 
     let scrolloff = cx.editor.config().scrolloff;
-    let line = args[0].parse::<usize>()?;
     goto_line_without_jumplist(
         cx.editor,
         NonZeroUsize::new(line),
@@ -2199,7 +2548,12 @@ pub(super) fn goto_line_number(
             // If we are invoked directly via a keybinding, Validate is
             // sent without any prior Update events. Ensure the cursor
             // is moved to the appropriate location.
-            update_goto_line_number_preview(cx, args)?;
+            if let Err(err) = update_goto_line_number_preview(cx, args) {
+                // `:goto 12x`: the preview of `12` ends here, not when a later `:goto` (in
+                // another buffer, maybe) is aborted.
+                abort_goto_line_number_preview(cx);
+                return Err(err);
+            }
 
             let last_selection = cx
                 .editor
@@ -2208,7 +2562,7 @@ pub(super) fn goto_line_number(
                 .expect("update_goto_line_number_preview should always set last_selection");
 
             let (view, doc) = current!(cx.editor);
-            view.push_jump(doc, (doc.id(), last_selection));
+            view.push_jump_to(doc, last_selection);
         }
 
         // When a user hits backspace and there are no numbers left,
@@ -2250,7 +2604,7 @@ fn set_option(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
     let key_error = || anyhow::anyhow!("Unknown key `{}`", key);
     let field_error = |_| anyhow::anyhow!("Could not parse field `{}`", arg);
 
-    let mut config = serde_json::json!(&cx.editor.config().deref());
+    let mut config = serde_json::json!(&cx.editor.config_to_change());
     let pointer = format!("/{}", key.replace('.', "/"));
     let value = config.pointer_mut(&pointer).ok_or_else(key_error)?;
 
@@ -2262,10 +2616,7 @@ fn set_option(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
     };
     let config = serde_json::from_value(config).map_err(field_error)?;
 
-    cx.editor
-        .config_events
-        .0
-        .send(ConfigEvent::Update(config))?;
+    cx.editor.send_config(config)?;
     Ok(())
 }
 
@@ -2285,7 +2636,7 @@ fn toggle_option(
 
     let key_error = || anyhow::anyhow!("Unknown key `{}`", key);
 
-    let mut config = serde_json::json!(&cx.editor.config().deref());
+    let mut config = serde_json::json!(&cx.editor.config_to_change());
     let pointer = format!("/{}", key.replace('.', "/"));
     let value = config.pointer_mut(&pointer).ok_or_else(key_error)?;
 
@@ -2307,6 +2658,7 @@ fn toggle_option(
                 .map(|res| res.map(|token| token.content))
                 .collect::<Result<_, _>>()
                 .map_err(|err| anyhow!("failed to parse values: {err}"))?;
+            ensure!(!values.is_empty(), "No values given for `{key}`");
 
             Value::String(
                 values
@@ -2336,6 +2688,7 @@ fn toggle_option(
                 .into_iter()
                 .collect::<Result<_, _>>()
                 .map_err(|err| anyhow!("failed to parse value: {err}"))?;
+            ensure!(!values.is_empty(), "No values given for `{key}`");
 
             if let Some(wrongly_typed_value) = values
                 .iter()
@@ -2357,12 +2710,58 @@ fn toggle_option(
     let config = serde_json::from_value(config)
         .map_err(|err| anyhow::anyhow!("Failed to parse config: {err}"))?;
 
-    cx.editor
-        .config_events
-        .0
-        .send(ConfigEvent::Update(config))?;
+    cx.editor.send_config(config)?;
     cx.editor.set_status(status);
     Ok(())
+}
+
+/// Shows (`Some(true)`), hides or toggles the scrollbar for the session: `[editor.scrollbar]
+/// enable`, as `:toggle scrollbar.enable` (nvim-scrollbar's `:ScrollbarShow`, `:ScrollbarHide`
+/// and `:ScrollbarToggle`).
+fn show_scrollbar(cx: &mut compositor::Context, show: Option<bool>) -> anyhow::Result<()> {
+    let mut config = cx.editor.config_to_change();
+    let enable = show.unwrap_or(!config.scrollbar.enable);
+    config.scrollbar.enable = enable;
+    cx.editor.send_config(config)?;
+    cx.editor.set_status(if enable {
+        "Scrollbar shown"
+    } else {
+        "Scrollbar hidden"
+    });
+    Ok(())
+}
+
+fn scrollbar_toggle(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    show_scrollbar(cx, None)
+}
+
+fn scrollbar_show(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    show_scrollbar(cx, Some(true))
+}
+
+fn scrollbar_hide(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    show_scrollbar(cx, Some(false))
 }
 
 /// Change the language of the current buffer at runtime.
@@ -2487,7 +2886,7 @@ fn index_impl(
     let selection = doc.selection(view.id);
 
     if selection.len() == 1 {
-        bail!("Sorting requires multiple selections. Hint: split selection first");
+        bail!("Indexing requires multiple selections. Hint: split selection first");
     }
 
     let mut fragments: Vec<_> = selection
@@ -2497,38 +2896,37 @@ fn index_impl(
 
     let count_selections = fragments.len();
 
-    let mut iter: Vec<isize> = if desc {
-        let start_from = start - ((count_selections - 1) * step) as isize;
-        (start_from..=start)
-            .rev()
-            .step_by(step)
-            .take(count_selections)
-            .collect()
-    } else {
-        (start..).step_by(step).take(count_selections).collect()
-    };
+    // Checked arithmetic: a huge --start or step must be an error, not a panic or a wrap.
+    let overflow = || anyhow!("Index overflows: --start or step is too large");
+    let step = isize::try_from(step).map_err(|_| overflow())?;
+    let mut iter: Vec<isize> = (0..count_selections)
+        .map(|i| {
+            let offset = isize::try_from(i).ok()?.checked_mul(step)?;
+            if desc {
+                start.checked_sub(offset)
+            } else {
+                start.checked_add(offset)
+            }
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(overflow)?;
 
     if reverse {
         iter.reverse();
     }
 
+    // The width of the widest index, counting a minus sign.
+    let width = iter
+        .iter()
+        .map(|&num| {
+            let digits = num.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+            digits + usize::from(num < 0)
+        })
+        .max()
+        .unwrap_or(1);
+
     fragments.iter_mut().zip(&iter).for_each(|(frag, index)| {
         let index_str = if pad {
-            let width = iter
-                .iter()
-                .map(|&num| {
-                    if num == 0 {
-                        return 1;
-                    }
-                    let width = num.abs().ilog10() as usize + 1;
-                    if num > 0 {
-                        width
-                    } else {
-                        width + 1
-                    }
-                })
-                .max()
-                .unwrap(); // we already checked that we have multiple selections
             format!("{:0width$}", index, width = width)
         } else {
             index.to_string()
@@ -2570,14 +2968,24 @@ fn reflow(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyho
         .unwrap_or_else(|| doc.text_width());
 
     let rope = doc.text();
+    let comment_tokens: Vec<&str> = doc
+        .language_config()
+        .and_then(|config| config.comment_tokens.as_deref())
+        .map(|tokens| tokens.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let options = helix_core::wrap::ReflowOptions {
+        text_width,
+        tab_width: doc.tab_width(),
+        line_ending: doc.line_ending.as_str(),
+        comment_tokens: &comment_tokens,
+    };
 
-    let selection = doc.selection(view.id);
-    let transaction = Transaction::change_by_selection(rope, selection, |range| {
-        let fragment = range.fragment(rope.slice(..));
-        let reflowed_text = helix_core::wrap::reflow_hard_wrap(&fragment, text_width);
-
-        (range.from(), range.to(), Some(reflowed_text))
-    });
+    let changes: Vec<_> = doc
+        .selection(view.id)
+        .line_ranges(rope.slice(..))
+        .flat_map(|(start, end)| helix_core::wrap::reflow(rope.slice(..), start, end, &options))
+        .collect();
+    let transaction = Transaction::change(rope, changes.into_iter());
 
     doc.apply(&transaction, view.id);
     doc.append_changes_to_history(view);
@@ -2653,12 +3061,80 @@ fn open_workspace_config(
     Ok(())
 }
 
+fn snippet_insert(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    snippets::insert_snippet_by_name(cx.editor, &args.join(" "))
+}
+
+fn snippets_open(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    snippets::open_snippet_file(cx.editor, &helix_loader::config_dir(), args.first())
+}
+
+fn snippets_open_workspace(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    snippets::open_snippet_file(
+        cx.editor,
+        &helix_loader::find_workspace().0.join(".helix"),
+        args.first(),
+    )
+}
+
+fn snippets_reload(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    snippets::reload(cx.editor);
+    Ok(())
+}
+
 fn open_log(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
     }
 
     cx.editor.open(&helix_loader::log_file(), Action::Replace)?;
+    Ok(())
+}
+
+/// Opens a URL with the system's opener (the browser for `https:`), like `gf` on one.
+fn open_url_externally(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let text = &args[0];
+    let url = Url::parse(text).map_err(|err| anyhow!("'{text}' is not a URL: {err}"))?;
+    cx.jobs.callback(crate::open_external_url_callback(url));
     Ok(())
 }
 
@@ -2911,6 +3387,8 @@ fn move_buffer_impl(
         .map(ToOwned::to_owned)
         .context("Scratch buffer cannot be moved. Use :write instead")?;
 
+    // A bare file name has an empty parent, and `~` has to be expanded before it is checked.
+    let new_path = helix_stdx::path::canonicalize(new_path);
     // if new_path is a directory, append the original file name
     // to move the file into that directory.
     let new_path = old_path
@@ -2931,6 +3409,15 @@ fn move_buffer_impl(
                 }
             }
         }
+    }
+
+    // A case-only rename on a case-insensitive filesystem names the same file, so compare
+    // file identity rather than paths.
+    if !options.force
+        && new_path.symlink_metadata().is_ok()
+        && !same_file::is_same_file(&old_path, &new_path).unwrap_or(false)
+    {
+        bail!("can't move file, destination exists (use :mv! to overwrite it)");
     }
 
     if let Err(err) = cx.editor.move_path(&old_path, new_path.as_ref()) {
@@ -3050,6 +3537,23 @@ pub const FOLD_SIGNATURE: Signature = Signature {
             doc: "Fold all textobjects, excluding specified ones.",
             ..Flag::DEFAULT
         },
+        Flag {
+            name: "indent",
+            alias: Some('i'),
+            doc: "Fold by indentation: the block of more indented lines the cursor is in (with --document, every block).",
+            ..Flag::DEFAULT
+        },
+        Flag {
+            name: "lsp",
+            alias: Some('l'),
+            doc: "Fold the language server's folding range the cursor is in (with --document, every range).",
+            ..Flag::DEFAULT
+        },
+        Flag {
+            name: "auto",
+            doc: "Fold text objects; without them (no tree-sitter text objects for the language, none found), the language server's folding ranges, else by indentation.",
+            ..Flag::DEFAULT
+        },
     ],
     ..Signature::DEFAULT
 };
@@ -3059,19 +3563,158 @@ fn fold(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
         return Ok(());
     }
 
+    let document = args.has_flag("document");
+    if args.has_flag("indent") {
+        let (view, doc) = current!(cx.editor);
+        return fold_indent(doc, view, document);
+    }
+    if args.has_flag("lsp") {
+        return fold_lsp(cx, document);
+    }
+    // `:fold` alone (no text object named, no `--all`): like `z f`, or `z M` with
+    // `--document`, rather than folding no kind of text object
+    if args.first().is_none() && !args.has_flag("all") && !args.has_flag("selection") {
+        let command = if document {
+            &super::MappableCommand::fold_all
+        } else {
+            &super::MappableCommand::fold
+        };
+        return run_static(cx, command);
+    }
+    let auto = args.has_flag("auto");
     let (view, doc) = current!(cx.editor);
 
     if args.has_flag("selection") {
         fold_selection(doc, view, args)
     } else {
         let loader = cx.editor.syn_loader.load();
-        fold_textobjects(doc, view, &loader, args)
+        if !auto || has_textobjects(doc, &loader) {
+            let folded = fold_textobjects(doc, view, &loader, args);
+            // with `--auto`, a place no text object covers (a Go import block, say): the
+            // lines selected, or the block of more indented lines there, whatever the
+            // language server does
+            if folded.is_ok() || !auto {
+                return folded;
+            }
+            if !document && fold_selected_lines(doc, view).is_ok() {
+                return Ok(());
+            }
+            if fold_indent(doc, view, document).is_ok() {
+                return Ok(());
+            }
+            return folded;
+        }
+        drop(loader);
+        let (view, doc) = current!(cx.editor);
+        // lines selected: those
+        if !document && fold_selected_lines(doc, view).is_ok() {
+            return Ok(());
+        }
+        let has_server = doc
+            .language_servers_with_feature(LanguageServerFeature::FoldingRanges)
+            .next()
+            .is_some();
+        if has_server {
+            fold_lsp(cx, document)
+        } else {
+            fold_indent(doc, view, document)
+        }
     }
 }
 
-fn fold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Result<()> {
-    use text_folding::{Fold, FoldObject};
+/// Whether the buffer's language has tree-sitter text objects to fold.
+fn has_textobjects(doc: &Document, loader: &Loader) -> bool {
+    doc.syntax()
+        .is_some_and(|syntax| loader.textobject_query(syntax.root_language()).is_some())
+}
 
+/// Folds blocks of more indented lines: the innermost one the cursor is in, or every one.
+fn fold_indent(doc: &mut Document, view: &View, document: bool) -> anyhow::Result<()> {
+    use text_folding::{indent_blocks, innermost_block, line_fold_points, FoldObject};
+    let text = doc.text().slice(..);
+    let blocks = indent_blocks(text, doc.tab_width());
+    let blocks = if document {
+        blocks
+    } else {
+        let cursor = doc.selection(view.id).primary().cursor(text);
+        innermost_block(&blocks, text.char_to_line(cursor))
+            .into_iter()
+            .collect()
+    };
+    let points: Vec<_> = blocks
+        .into_iter()
+        .filter_map(|(header, last)| line_fold_points(text, FoldObject::Indent, header, last))
+        .collect();
+    if points.is_empty() {
+        return Err(anyhow!(
+            "Nothing to fold: no lines are indented under this one."
+        ));
+    }
+    doc.replace_folds(view, points);
+    Ok(())
+}
+
+/// Folds the language server's folding range the cursor is in, or every one. The ranges come
+/// back later; the folds are made then.
+fn fold_lsp(cx: &mut compositor::Context, document: bool) -> anyhow::Result<()> {
+    let (view, doc) = current_ref!(cx.editor);
+    let Some(server) = doc
+        .language_servers_with_feature(LanguageServerFeature::FoldingRanges)
+        .next()
+    else {
+        return Err(anyhow!(
+            "No language server of this buffer has folding ranges."
+        ));
+    };
+    let Some(future) = server.text_document_folding_range(doc.identifier()) else {
+        return Err(anyhow!(
+            "No language server of this buffer has folding ranges."
+        ));
+    };
+    let (doc_id, view_id) = (doc.id(), view.id);
+    cx.jobs.callback(async move {
+        let ranges = future.await?.unwrap_or_default();
+        let call: crate::job::Callback = crate::job::Callback::Editor(Box::new(move |editor| {
+            use text_folding::{innermost_block, line_fold_points, FoldObject};
+            if !editor.tree.contains(view_id) {
+                return;
+            }
+            let view = editor.tree.get(view_id);
+            let Some(doc) = editor.documents.get_mut(&doc_id) else {
+                return;
+            };
+            let text = doc.text().slice(..);
+            let mut blocks: Vec<(usize, usize)> = ranges
+                .iter()
+                .map(|range| (range.start_line as usize, range.end_line as usize))
+                .filter(|(start, end)| end > start && *end < text.len_lines())
+                .collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            if !document {
+                let cursor = doc.selection(view_id).primary().cursor(text);
+                blocks = innermost_block(&blocks, text.char_to_line(cursor))
+                    .into_iter()
+                    .collect();
+            }
+            let points: Vec<_> = blocks
+                .into_iter()
+                .filter_map(|(header, last)| {
+                    line_fold_points(text, FoldObject::Region, header, last)
+                })
+                .collect();
+            if points.is_empty() {
+                editor.set_error("Nothing to fold: the cursor is in no folding range.");
+                return;
+            }
+            doc.replace_folds(view, points);
+        }));
+        Ok(call)
+    });
+    Ok(())
+}
+
+fn fold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Result<()> {
     // additional validation
     let invalid = args.has_flag("document") || args.has_flag("all") || args.first().is_some();
     if invalid {
@@ -3080,6 +3723,14 @@ fn fold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Result
             with the flag `selection`."
         ));
     }
+
+    fold_selected_lines(doc, view)
+}
+
+/// Folds the lines of the primary selection, the first one shown (`:fold --selection`, and
+/// `z f` on a selection of lines no text object covers).
+fn fold_selected_lines(doc: &mut Document, view: &View) -> anyhow::Result<()> {
+    use text_folding::{Fold, FoldObject};
 
     let text = doc.text().slice(..);
     let range = doc.selection(view.id).primary();
@@ -3236,9 +3887,9 @@ pub fn fold_textobjects(
                 (start..end) == range
             };
 
-            (overlapped && nested).then_some((cap, range))
+            (overlapped && nested).then_some((cap, cap_node, range))
         })
-        .filter_map(|(cap, range)| {
+        .filter_map(|(cap, cap_node, range)| {
             let capture_name = cap.name(textobject_query.query());
             match capture_name {
                 "class.around" | "function.around" => {
@@ -3247,12 +3898,19 @@ pub fn fold_textobjects(
                         "function.around" => ("function.inside", "function"),
                         _ => unreachable!(),
                     };
-                    let node = syntax
-                        .descendant_for_byte_range(range.start as u32, range.end as u32)
-                        .expect("The range must belong to the captured node.");
+                    // A grouped capture (`(attribute_item)* @function.around .
+                    // (function_item) @function.around`) ends with the object itself;
+                    // looking a node up by the group's range would find the common
+                    // parent and fold the first body found anywhere inside it.
+                    let node = match cap_node {
+                        CapturedNode::Single(node) => node,
+                        CapturedNode::Grouped(nodes) => nodes.last()?.clone(),
+                    };
                     textobject_query
                         .capture_nodes(capture, &node, text)?
                         .next()
+                        // an empty (missing) body has nothing to fold
+                        .filter(|cap_node| cap_node.start_byte() < cap_node.end_byte())
                         .map(|cap_node| {
                             let header = text.byte_to_char(range.start);
                             let target = {
@@ -3323,9 +3981,53 @@ fn unfold(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyho
         return Ok(());
     }
 
+    // `:unfold` alone: like `z o` (`z O` with `--recursive`, `z R` with `--document`), rather
+    // than unfolding no kind of text object
+    if args.first().is_none()
+        && !args.has_flag("all")
+        && !args.has_flag("auto")
+        && !args.has_flag("selection")
+    {
+        let command = if args.has_flag("document") {
+            &super::MappableCommand::unfold_all
+        } else if args.has_flag("recursive") {
+            &super::MappableCommand::unfold_recursive
+        } else {
+            &super::MappableCommand::unfold
+        };
+        return run_static(cx, command);
+    }
+
     let (view, doc) = current!(cx.editor);
 
-    if args.has_flag("selection") {
+    if args.has_flag("auto") {
+        use text_folding::FoldObject;
+        if args.has_flag("document") {
+            // every kind of fold: text objects, selections, indentation, language server
+            return unfold_matching(doc, view, &args, |_| true);
+        }
+        // the text objects first, as without `--auto`; then the other folds
+        let loader = cx.editor.syn_loader.load();
+        if has_textobjects(doc, &loader) {
+            let line = if args.has_flag("recursive") {
+                "--all --recursive"
+            } else {
+                "--all"
+            };
+            let signature = TYPABLE_COMMAND_MAP
+                .get("unfold")
+                .expect("unfold is a command")
+                .signature;
+            let textobject_args = Args::parse(line, signature, true, |token| Ok(token.content))
+                .map_err(|err| anyhow!("{err}"))?;
+            if unfold_textobjects(doc, view, &loader, textobject_args).is_ok() {
+                return Ok(());
+            }
+        }
+        unfold_matching(doc, view, &args, |object| {
+            !matches!(object, FoldObject::TextObject(_))
+        })
+    } else if args.has_flag("selection") {
         unfold_selection(doc, view, args)
     } else {
         let loader = cx.editor.syn_loader.load();
@@ -3334,9 +4036,6 @@ fn unfold(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyho
 }
 
 fn unfold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Result<()> {
-    use std::cmp::{max, min};
-
-    use graphemes::prev_grapheme_boundary;
     use text_folding::FoldObject;
 
     // additional validation
@@ -3347,6 +4046,23 @@ fn unfold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Resu
             with the flag `selection`."
         ));
     }
+    // the folds not made from text objects: selections, indentation, language servers
+    unfold_matching(doc, view, &args, |object| {
+        !matches!(object, FoldObject::TextObject(_))
+    })
+}
+
+/// Unfolds the folds of the objects `keep` accepts that overlap the selection (or the whole
+/// document with `--document`); the outermost ones only, unless `--recursive`.
+fn unfold_matching(
+    doc: &mut Document,
+    view: &View,
+    args: &Args,
+    keep: impl Fn(&text_folding::FoldObject) -> bool,
+) -> anyhow::Result<()> {
+    use std::cmp::{max, min};
+
+    use graphemes::prev_grapheme_boundary;
 
     let text = doc.text().slice(..);
     let Some(container) = doc.fold_container(view.id) else {
@@ -3371,7 +4087,7 @@ fn unfold_selection(doc: &mut Document, view: &View, args: Args) -> anyhow::Resu
         .start_points()
         .iter()
         .enumerate()
-        .filter(|(_, sfp)| matches!(sfp.object, FoldObject::Selection))
+        .filter(|(_, sfp)| keep(&sfp.object))
         .filter(|(_, sfp)| sfp.is_superest() || args.has_flag("recursive"))
         .filter(|(_, sfp)| {
             let fold = sfp.fold(container);
@@ -3564,6 +4280,269 @@ const WRITE_NO_FORMAT_FLAG: Flag = Flag {
     ..Flag::DEFAULT
 };
 
+/// `:copen`: shows (or focuses) the quickfix panel, see `ui::quickfix::reopen`.
+fn quickfix_toggle(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.jobs.callback(async {
+        let call: job::Callback = job::Callback::EditorCompositor(Box::new(
+            |editor: &mut Editor, compositor: &mut Compositor| {
+                if editor.quickfix_panel.visible {
+                    ui::quickfix::close(compositor, editor);
+                } else {
+                    ui::quickfix::reopen(compositor, editor);
+                }
+            },
+        ));
+        Ok(call)
+    });
+    Ok(())
+}
+
+fn quickfix_open(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.jobs.callback(async {
+        let call: job::Callback = job::Callback::EditorCompositor(Box::new(
+            |editor: &mut Editor, compositor: &mut Compositor| {
+                ui::quickfix::reopen(compositor, editor);
+            },
+        ));
+        Ok(call)
+    });
+    Ok(())
+}
+
+/// `:cclose`: closes the quickfix panel.
+fn quickfix_close(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.jobs.callback(async {
+        let call: job::Callback = job::Callback::EditorCompositor(Box::new(
+            |editor: &mut Editor, compositor: &mut Compositor| {
+                ui::quickfix::close(compositor, editor);
+            },
+        ));
+        Ok(call)
+    });
+    Ok(())
+}
+
+/// A 1-based tab page number argument.
+fn tab_number(arg: &str) -> anyhow::Result<usize> {
+    match arg.parse::<usize>() {
+        Ok(number) if number > 0 => Ok(number - 1),
+        _ => Err(anyhow!(
+            "A tab page number (1 or more) was expected, not '{arg}'"
+        )),
+    }
+}
+
+fn tab_new(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let open_before = cx.editor.documents.len();
+    let doc_id = match args.first() {
+        Some(path) => {
+            let path = helix_stdx::path::expand_tilde(Path::new(path));
+            cx.editor
+                .open(&path, Action::Load)
+                .map_err(|err| anyhow!("Failed to open {}: {err}", path.display()))?
+        }
+        None => cx.editor.new_file(Action::Load),
+    };
+    let opened = cx.editor.documents.len() > open_before;
+    let from = cx.editor.tree.active_tab();
+    cx.editor.new_tab(doc_id);
+    // A buffer opened for the new tab is the new tab's only, not the one the command ran in
+    // (the bufferline of each tab lists its own buffers).
+    if opened {
+        cx.editor.remove_from_tab(from, doc_id);
+    }
+    Ok(())
+}
+
+fn tab_close(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.editor.close_tab().map_err(|err| anyhow!(err))
+}
+
+fn tab_only(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let shown = cx.editor.tree.active_tab();
+    let others: Vec<ViewId> = (0..cx.editor.tree.tab_count())
+        .filter(|tab| *tab != shown)
+        .flat_map(|tab| cx.editor.tree.tab_views(tab))
+        .collect();
+    for view in others {
+        cx.editor.close(view);
+    }
+    Ok(())
+}
+
+/// `:lopen`: the location list of the focused window, in a picker (or the quickfix panel).
+fn location_list_open(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    run_static(cx, &super::MappableCommand::location_list_picker)
+}
+
+fn location_list_next(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    run_static(cx, &super::MappableCommand::location_list_next)
+}
+
+fn location_list_prev(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    run_static(cx, &super::MappableCommand::location_list_prev)
+}
+
+fn location_list_add(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let list = super::quicklist::List::focused_location(cx.editor);
+    super::quicklist::add_to(cx.editor, list);
+    Ok(())
+}
+
+fn location_list_clear(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let list = super::quicklist::List::focused_location(cx.editor);
+    super::quicklist::set_list(cx.editor, list, Vec::new());
+    Ok(())
+}
+
+/// `:ldiagnostics`: the diagnostics of the focused buffer into the window's location list.
+fn location_list_diagnostics(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let entries = super::quicklist::diagnostics_entries(cx.editor);
+    let list = super::quicklist::List::focused_location(cx.editor);
+    super::quicklist::set_list(cx.editor, list, entries);
+    Ok(())
+}
+
+fn tab_next(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let count = cx.editor.tree.tab_count();
+    let index = match args.first() {
+        Some(number) => {
+            let index = tab_number(number)?;
+            if index >= count {
+                return Err(anyhow!("There are {count} tab pages"));
+            }
+            index
+        }
+        None => (cx.editor.tree.active_tab() + 1) % count,
+    };
+    cx.editor.switch_tab(index);
+    Ok(())
+}
+
+fn tab_previous(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let count = cx.editor.tree.tab_count();
+    let back = match args.first() {
+        Some(number) => tab_number(number)? + 1,
+        None => 1,
+    } % count;
+    cx.editor
+        .switch_tab((cx.editor.tree.active_tab() + count - back) % count);
+    Ok(())
+}
+
+fn tab_move(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let index = match args.first() {
+        Some(number) => tab_number(number)?,
+        None => usize::MAX,
+    };
+    cx.editor.tree.move_tab(index);
+    Ok(())
+}
+
+fn undo_tree(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let (view, doc) = current_ref!(cx.editor);
+    let (view_id, doc_id) = (view.id, doc.id());
+    // (shown once the command line is gone)
+    cx.jobs.callback(async move {
+        let call: crate::job::Callback =
+            crate::job::Callback::EditorCompositor(Box::new(move |editor, compositor| {
+                if let Some(picker) = crate::ui::undo_tree::picker(editor, doc_id, view_id) {
+                    crate::ui::quickfix::show(compositor, editor, picker);
+                }
+            }));
+        Ok(call)
+    });
+    Ok(())
+}
+
 fn notifications_history(
     cx: &mut compositor::Context,
     _args: Args,
@@ -3695,7 +4674,7 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     TypableCommand {
         name: "open",
         aliases: &["o", "edit", "e"],
-        doc: "Open a file from disk into the current view.",
+        doc: "Open a file from disk into the current view, or an http(s) URL in a buffer of its own.",
         fun: open,
         completer: CommandCompleter::all(completers::filename),
         signature: Signature {
@@ -4206,6 +5185,50 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
+        name: "restore-change",
+        aliases: &[],
+        doc: "Restore the changes touched by the selections from HEAD.",
+        fun: restore_change,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "file-history",
+        aliases: &[],
+        doc: "Browse the commits that changed the current file.",
+        fun: file_history,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "git-history",
+        aliases: &["vcs-history"],
+        doc: "Browse the repository's commits and the files they changed.",
+        fun: git_history,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "blame",
+        aliases: &[],
+        doc: "Show the commit that last changed the current line, with copy actions.",
+        fun: blame,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
         name: "reload",
         aliases: &["rl"],
         doc: "Discard changes and reload from the source file.",
@@ -4235,7 +5258,7 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         completer: CommandCompleter::none(),
         signature: Signature {
             positionals: (0, Some(0)),
-            flags: &[WRITE_NO_FORMAT_FLAG],
+            flags: &[WRITE_NO_FORMAT_FLAG, WRITE_NO_CODE_ACTIONS_FLAG],
             ..Signature::DEFAULT
         },
     },
@@ -4581,6 +5604,50 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
+        name: "snippet-insert",
+        aliases: &[],
+        doc: "Insert the snippet with the given name at the selections.",
+        fun: snippet_insert,
+        completer: CommandCompleter::positional(&[completers::snippet]),
+        signature: Signature {
+            positionals: (1, None),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "snippets-open",
+        aliases: &[],
+        doc: "Open snippets.toml, or snippets/<file> in the user config directory.",
+        fun: snippets_open,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "snippets-open-workspace",
+        aliases: &[],
+        doc: "Open .helix/snippets.toml, or .helix/snippets/<file> of the workspace.",
+        fun: snippets_open_workspace,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "snippets-reload",
+        aliases: &[],
+        doc: "Reload the user and workspace snippets from disk.",
+        fun: snippets_reload,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
         name: "log-open",
         aliases: &[],
         doc: "Open the helix log file.",
@@ -4588,6 +5655,17 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         completer: CommandCompleter::none(),
         signature: Signature {
             positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "open-url",
+        aliases: &[],
+        doc: "Open a URL with the system's opener: the browser for a web page.",
+        fun: open_url_externally,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (1, Some(1)),
             ..Signature::DEFAULT
         },
     },
@@ -4677,6 +5755,39 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
+        name: "scrollbar-toggle",
+        aliases: &[],
+        doc: "Show or hide the scrollbar on the right of each view, for this session.",
+        fun: scrollbar_toggle,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "scrollbar-show",
+        aliases: &[],
+        doc: "Show the scrollbar on the right of each view, for this session.",
+        fun: scrollbar_show,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "scrollbar-hide",
+        aliases: &[],
+        doc: "Hide the scrollbar on the right of each view, for this session.",
+        fun: scrollbar_hide,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
         name: "move",
         aliases: &["mv"],
         doc: "Move the current buffer and its corresponding file to a different path",
@@ -4751,7 +5862,7 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
                 Flag {
                     name: "selection",
                     alias: Some('s'),
-                    doc: "Unfold folds that were folded with the flag `selection`.",
+                    doc: "Unfold folds made from a selection, by indentation or from the language server.",
                     ..Flag::DEFAULT
                 },
                 Flag {
@@ -4772,6 +5883,11 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
                     doc: "Unfold both superest and nested folds.",
                     ..Flag::DEFAULT
                 },
+                Flag {
+                    name: "auto",
+                    doc: "Unfold folds of every kind (text objects, selections, indentation, language server).",
+                    ..Flag::DEFAULT
+                },
             ],
             ..Signature::DEFAULT
         },
@@ -4784,6 +5900,182 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         completer: CommandCompleter::none(),
         signature: Signature {
             positionals: (0, None),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "quickfix",
+        aliases: &[],
+        doc: "Show the quickfix panel with the focus (the last list it showed, or the quicklist), or hide it when it is open",
+        fun: quickfix_toggle,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "copen",
+        aliases: &["quickfix-open"],
+        doc: "Show the quickfix panel: focus it, or show the last list it showed again, or the quicklist.",
+        fun: quickfix_open,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "cclose",
+        aliases: &["quickfix-close"],
+        doc: "Close the quickfix panel.",
+        fun: quickfix_close,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-new",
+        aliases: &["tabnew", "tabedit", "tabe"],
+        doc: "Open a new tab page, with the file given or an empty buffer.",
+        fun: tab_new,
+        completer: CommandCompleter::positional(&[completers::filename]),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-close",
+        aliases: &["tabclose", "tabc"],
+        doc: "Close the tab page shown (its windows; not the last tab).",
+        fun: tab_close,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-only",
+        aliases: &["tabonly", "tabo"],
+        doc: "Close every tab page but the one shown.",
+        fun: tab_only,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list",
+        aliases: &["lopen", "lop", "llist"],
+        doc: "Show the location list of the window (its own list of locations), in a picker or the quickfix panel.",
+        fun: location_list_open,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list-next",
+        aliases: &["lnext", "lne"],
+        doc: "Go to the next entry of the window's location list.",
+        fun: location_list_next,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list-previous",
+        aliases: &["lprevious", "lprev", "lp", "lN"],
+        doc: "Go to the previous entry of the window's location list.",
+        fun: location_list_prev,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list-add",
+        aliases: &["ladd"],
+        doc: "Add the cursor's place to the window's location list.",
+        fun: location_list_add,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list-clear",
+        aliases: &["lclear"],
+        doc: "Empty the window's location list.",
+        fun: location_list_clear,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "location-list-diagnostics",
+        aliases: &["ldiagnostics", "ldiag"],
+        doc: "Put the diagnostics of the buffer in the window's location list.",
+        fun: location_list_diagnostics,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-next",
+        aliases: &["tabnext", "tabn"],
+        doc: "Show the next tab page, or tab page N (1-based) when given.",
+        fun: tab_next,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-previous",
+        aliases: &["tabprevious", "tabp", "tabN"],
+        doc: "Show the previous tab page (N tab pages back when given).",
+        fun: tab_previous,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "tab-move",
+        aliases: &["tabmove"],
+        doc: "Move the tab page shown to position N (1-based; the last without N).",
+        fun: tab_move,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "undo-tree",
+        aliases: &["undotree"],
+        doc: "Show the undo tree in a picker: every revision of the buffer, branches included, each previewed. Enter turns the buffer into the one under the cursor.",
+        fun: undo_tree,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
             ..Signature::DEFAULT
         },
     },
@@ -4867,10 +6159,75 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
-        name: "explorer-toggle",
+        name: "diff",
         aliases: &[],
-        doc: "Toggle the explorer file tree panel",
-        fun: explorer_toggle,
+        doc: "Show a side-by-side diff of two files: `:diff <old> <new>`, or `:diff <old>` against the current buffer. The old version is a read-only snapshot on the left, the new one an editable buffer on the right",
+        fun: diff_command,
+        completer: CommandCompleter::all(completers::filename),
+        signature: Signature { positionals: (1, Some(2)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "diff-buffers",
+        aliases: &[],
+        doc: "Show a side-by-side diff of two buffers: `:diff-buffers <old> [<new>]` (by name or path; the new one defaults to the current buffer). The old one is shown as a snapshot taken now",
+        fun: diff_buffers_command,
+        completer: CommandCompleter::all(completers::buffer),
+        signature: Signature { positionals: (1, Some(2)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "diff-git",
+        aliases: &[],
+        doc: "Show a side-by-side diff of the current file and its version in git: the index by default (what `git diff` shows), or a revision (`:diff-git HEAD`, `:diff-git main`)",
+        fun: diff_git_command,
+        completer: CommandCompleter::none(),
+        signature: Signature { positionals: (0, Some(1)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "diff-review",
+        aliases: &[],
+        doc: "Review the changed files in side-by-side diffs, one after the other (`]f` / `[f`): against git as `git status` lists them, or `:diff-review <revision>` for the files changed since a revision",
+        fun: diff_review_command,
+        completer: CommandCompleter::none(),
+        signature: Signature { positionals: (0, Some(1)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "diff-commit",
+        aliases: &[],
+        doc: "Commit what is staged: writes the message (in a split, the changed files in the quickfix panel when enabled), which :w commits",
+        fun: diff_commit_command,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            flags: &[Flag {
+                name: "amend",
+                alias: Some('a'),
+                doc: "replace the last commit (its message to start from)",
+                ..Flag::DEFAULT
+            }],
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "diff-merge",
+        aliases: &[],
+        doc: "Resolve the merge conflicts of the current file: your version, the result and theirs side by side (>> yours, << theirs, gb both; :w marks it resolved)",
+        fun: diff_merge_command,
+        completer: CommandCompleter::none(),
+        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "diff-close",
+        aliases: &[],
+        doc: "Close the side-by-side diff of the current window (the right side's buffer stays)",
+        fun: diff_close_command,
+        completer: CommandCompleter::none(),
+        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "explorer",
+        aliases: &[],
+        doc: "Show the explorer on the side set by [editor.explorer] side (left, right or floating), or hide it when it is open",
+        fun: explorer,
         completer: CommandCompleter::none(),
         signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
     },
@@ -4883,42 +6240,10 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
     },
     TypableCommand {
-        name: "explorer-left",
-        aliases: &[],
-        doc: "Show the explorer panel pinned to the editor's left edge",
-        fun: explorer_left,
-        completer: CommandCompleter::none(),
-        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
-    },
-    TypableCommand {
-        name: "explorer-right",
-        aliases: &[],
-        doc: "Show the explorer panel pinned to the editor's right edge",
-        fun: explorer_right,
-        completer: CommandCompleter::none(),
-        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
-    },
-    TypableCommand {
         name: "explorer-float",
         aliases: &[],
-        doc: "Show the explorer panel as a floating window over the editor",
+        doc: "Show the explorer as a floating window, or hide it when it is one",
         fun: explorer_float,
-        completer: CommandCompleter::none(),
-        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
-    },
-    TypableCommand {
-        name: "explorer-float-toggle",
-        aliases: &[],
-        doc: "Toggle the explorer panel as a floating window, independently of the pinned panel",
-        fun: explorer_float_toggle,
-        completer: CommandCompleter::none(),
-        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
-    },
-    TypableCommand {
-        name: "explorer-float-reset",
-        aliases: &[],
-        doc: "Forget the floating explorer window's mouse-set position and size, going back to the config",
-        fun: explorer_float_reset,
         completer: CommandCompleter::none(),
         signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
     },
@@ -4959,12 +6284,145 @@ pub static TYPABLE_COMMAND_MAP: LazyLock<HashMap<&'static str, &'static TypableC
             .collect()
     });
 
-fn execute_command_line(
+/// Checks that a custom command only names things that exist.
+///
+/// Custom commands run built-in commands, so they cannot call each other.
+pub fn validate_custom_command(
+    custom: &helix_view::custom_commands::CustomCommand,
+) -> Result<(), String> {
+    let is_macro = |item: &String| item.starts_with('@');
+    if custom.commands.iter().any(is_macro) && custom.commands.len() > 1 {
+        return Err("a key macro must be the only command".into());
+    }
+    for item in &custom.commands {
+        if let Some(line) = item.strip_prefix(':') {
+            let (name, _, _) = command_line::split(line.trim_start());
+            if !TYPABLE_COMMAND_MAP.contains_key(name) {
+                return Err(format!(
+                    "`{item}`: `:{name}` is not a built-in typable command (custom commands cannot run other custom commands)"
+                ));
+            }
+        } else {
+            item.parse::<super::MappableCommand>()
+                .map_err(|err| format!("`{item}`: {err}"))?;
+        }
+    }
+    if let Some(completer) = &custom.completer {
+        let name = completer.strip_prefix(':').unwrap_or(completer);
+        if !TYPABLE_COMMAND_MAP.contains_key(name) {
+            return Err(format!(
+                "completer `{completer}` is not a built-in typable command"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Runs a custom command with the arguments in `args_line`.
+pub(super) fn run_custom_command(
+    cx: &mut compositor::Context,
+    name: &str,
+    custom: &helix_view::custom_commands::CustomCommand,
+    args_line: &str,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let signature = Signature {
+        positionals: (0, None),
+        ..Signature::DEFAULT
+    };
+    let args: Vec<String> = Args::parse(args_line, signature, true, |token| {
+        expansion::expand(cx.editor, token).map_err(|err| err.into())
+    })
+    .map_err(|err| anyhow!("'{name}': {err}"))?
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+
+    let previous = cx.editor.command_args.replace(args);
+    let result = run_custom_items(cx, custom);
+    cx.editor.command_args = previous;
+    result.map_err(|err| anyhow!("'{name}': {err}"))
+}
+
+fn run_custom_items(
+    cx: &mut compositor::Context,
+    custom: &helix_view::custom_commands::CustomCommand,
+) -> anyhow::Result<()> {
+    for item in &custom.commands {
+        if let Some(line) = item.strip_prefix(':') {
+            let (name, rest, _) = command_line::split(line.trim_start());
+            let command = TYPABLE_COMMAND_MAP
+                .get(name)
+                .ok_or_else(|| anyhow!("no such command: '{name}'"))?;
+            execute_command(cx, command, rest, PromptEvent::Validate)?;
+        } else {
+            let command: super::MappableCommand = item.parse()?;
+            run_static(cx, &command)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a static command or key macro from a context without a compositor:
+/// whatever it asks of the compositor happens after the current event.
+fn run_static(
+    cx: &mut compositor::Context,
+    command: &super::MappableCommand,
+) -> anyhow::Result<()> {
+    let mut command_cx = super::Context {
+        register: None,
+        count: None,
+        editor: cx.editor,
+        callback: Vec::new(),
+        on_next_key_callback: None,
+        jobs: cx.jobs,
+        plugin_manager: cx.plugin_manager.clone(),
+    };
+    command.execute(&mut command_cx);
+    if command_cx.on_next_key_callback.is_some() {
+        bail!(
+            "'{}' waits for another key; use a key macro such as `@...` instead",
+            command.name()
+        );
+    }
+    for callback in command_cx.callback {
+        compositor::defer(callback);
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_command_line(
     cx: &mut compositor::Context,
     input: &str,
     event: PromptEvent,
 ) -> anyhow::Result<()> {
     let (command, rest, _) = command_line::split(input);
+    if command.is_empty() {
+        return Ok(());
+    }
+    // a plugin's `command_pre` handler may keep it from running
+    if event == PromptEvent::Validate
+        && !cx
+            .editor
+            .command_allowed(command.trim_start_matches('^'), rest)
+    {
+        return Ok(());
+    }
+
+    // Custom commands shadow the built-in ones; `:^name` reaches the built-in.
+    let command = match command.strip_prefix('^') {
+        Some(builtin) => builtin,
+        None => {
+            let custom = cx.editor.config().commands.get(command).cloned();
+            if let Some(custom) = custom {
+                return run_custom_command(cx, command, &custom, rest, event);
+            }
+            command
+        }
+    };
     if command.is_empty() {
         return Ok(());
     }
@@ -5023,6 +6481,9 @@ pub(super) fn command_mode(cx: &mut Context) {
     // Clear any previous error status when entering command mode
     cx.editor.clear_status();
 
+    // Keep the register selected before `:` (as in `"a:yank-join`) for the typed command.
+    let register = cx.register;
+
     let cmdline_style = cx.editor.config().cmdline.style;
 
     match cmdline_style {
@@ -5036,15 +6497,24 @@ pub(super) fn command_mode(cx: &mut Context) {
                 Some(':'),
                 completer,
                 move |cx: &mut compositor::Context, input: &str, event: PromptEvent| {
-                    if let Err(err) = execute_command_line(cx, input, event) {
+                    cx.editor.selected_register = register;
+                    let res = execute_command_line(cx, input, event);
+                    cx.editor.selected_register = None;
+                    if let Err(err) = res {
                         cx.editor.set_error(err.to_string());
                     }
                 },
                 CmdlineStyle::Popup,
             );
 
-            // Configure popup-specific settings
-            cmdline = cmdline.with_language("sh", cx.editor.syn_loader.clone());
+            // The documentation of the command, below the popup.
+            let custom = cx.editor.config().commands.clone();
+            let plugin_commands = plugin_commands(cx);
+            cmdline = cmdline.with_doc_fn(Box::new(move |input| {
+                custom_command_doc(&custom, input)
+                    .or_else(|| command_line_doc(input))
+                    .or_else(|| plugin_command_doc(&plugin_commands, input))
+            }));
 
             cx.push_layer(Box::new(cmdline));
         }
@@ -5060,18 +6530,67 @@ pub(super) fn command_mode(cx: &mut Context) {
                 Some(':'),
                 completer,
                 move |cx: &mut compositor::Context, input: &str, event: PromptEvent| {
-                    if let Err(err) = execute_command_line(cx, input, event) {
+                    cx.editor.selected_register = register;
+                    let res = execute_command_line(cx, input, event);
+                    cx.editor.selected_register = None;
+                    if let Err(err) = res {
                         cx.editor.set_error(err.to_string());
                     }
                 },
             );
-            prompt.doc_fn = Box::new(command_line_doc);
+            let custom = cx.editor.config().commands.clone();
+            let plugin_commands = plugin_commands(cx);
+            prompt.doc_fn = Box::new(move |input| {
+                custom_command_doc(&custom, input)
+                    .or_else(|| command_line_doc(input))
+                    .or_else(|| plugin_command_doc(&plugin_commands, input))
+            });
 
             // Calculate initial completion
             prompt.recalculate_completion(cx.editor);
             cx.push_layer(Box::new(prompt));
         }
     }
+}
+
+/// The plugins' `:` commands (taken when the command line opens: the help below it is looked
+/// up on every key).
+fn plugin_commands(cx: &Context) -> Vec<helix_plugin::types::CommandMetadata> {
+    cx.plugin_manager
+        .as_ref()
+        .map(|plugins| plugins.get_commands())
+        .unwrap_or_default()
+}
+
+/// Help for a plugin's command: its description, and its arguments.
+fn plugin_command_doc<'a>(
+    commands: &[helix_plugin::types::CommandMetadata],
+    input: &str,
+) -> Option<Cow<'a, str>> {
+    let (name, _, _) = command_line::split(input);
+    let command = commands.iter().find(|command| command.name == name)?;
+    let mut doc = command.doc.clone();
+    if let Some(args) = &command.args {
+        write!(doc, "\nArguments: {args}").unwrap();
+    }
+    Some(Cow::Owned(doc))
+}
+
+/// Help for a custom command: its description (Markdown) or what it runs.
+fn custom_command_doc<'a>(
+    commands: &std::collections::BTreeMap<String, helix_view::custom_commands::CustomCommand>,
+    input: &str,
+) -> Option<Cow<'a, str>> {
+    let (name, _, _) = command_line::split(input);
+    let command = commands.get(name)?;
+    let mut doc = match &command.desc {
+        Some(desc) => desc.clone(),
+        None => format!("Runs: {}", command.commands.join(", ")),
+    };
+    if let Some(accepts) = &command.accepts {
+        write!(doc, "\nArguments: {accepts}").unwrap();
+    }
+    Some(Cow::Owned(doc))
 }
 
 fn command_line_doc(input: &str) -> Option<Cow<'_, str>> {
@@ -5150,7 +6669,7 @@ fn complete_command_line(
     editor: &Editor,
     input: &str,
     plugin_manager: Option<Arc<PluginManager>>,
-) -> Vec<ui::prompt::Completion> {
+) -> CompletionResult {
     let (command, rest, complete_command) = command_line::split(input);
 
     if complete_command {
@@ -5163,6 +6682,19 @@ fn complete_command_line(
         .map(|(name, _)| (0.., name.into()))
         .collect();
 
+        // custom commands that are not hidden
+        let config = editor.config();
+        let custom_names = config
+            .commands
+            .iter()
+            .filter(|(_, command)| !command.hidden)
+            .map(|(name, _)| name.as_str());
+        completions.extend(
+            fuzzy_match(input, custom_names, false)
+                .into_iter()
+                .map(|(name, _)| (0.., name.to_string().into())),
+        );
+
         if let Some(pm) = plugin_manager {
             let commands = pm.get_commands();
             let plugin_completions =
@@ -5171,12 +6703,21 @@ fn complete_command_line(
                     .map(|(name, _)| (0.., name.to_string().into()));
             completions.extend(plugin_completions);
         }
-        completions
+        CompletionResult::Immediate(completions)
     } else {
-        TYPABLE_COMMAND_MAP
-            .get(command)
-            .map_or_else(Vec::new, |cmd| {
-                let args_offset = command.len() + 1;
+        let args_offset = command.len() + 1;
+        // A custom command borrows the completion of a built-in one.
+        let custom = editor.config().commands.get(command).cloned();
+        let builtin = match &custom {
+            Some(custom) => custom
+                .completer
+                .as_deref()
+                .map(|name| name.strip_prefix(':').unwrap_or(name)),
+            None => Some(command.strip_prefix('^').unwrap_or(command)),
+        };
+        builtin
+            .and_then(|name| TYPABLE_COMMAND_MAP.get(name))
+            .map_or(CompletionResult::Immediate(Vec::new()), |cmd| {
                 complete_command_args(editor, cmd.signature, &cmd.completer, rest, args_offset)
             })
     }
@@ -5188,7 +6729,7 @@ pub fn complete_command_args(
     completer: &CommandCompleter,
     input: &str,
     offset: usize,
-) -> Vec<ui::prompt::Completion> {
+) -> CompletionResult {
     use command_line::{CompletionState, ExpansionKind, Tokenizer};
 
     // TODO: completion should depend on the location of the cursor instead of the end of the
@@ -5228,7 +6769,7 @@ pub fn complete_command_args(
 
     // Don't complete on closed tokens, for example after writing a closing double quote.
     if token.is_terminated {
-        return Vec::new();
+        return CompletionResult::Immediate(Vec::new());
     }
 
     match token.kind {
@@ -5243,10 +6784,15 @@ pub fn complete_command_args(
                         .expect("completion state to be positional");
                     let completer = completer.for_argument_number(n);
 
-                    completer(editor, &token.content)
-                        .into_iter()
-                        .map(|(range, span)| quote_completion(&token, range, span, offset))
-                        .collect()
+                    completer(editor, &token.content).map({
+                        let token = token.clone().into_owned();
+                        move |completions| {
+                            completions
+                                .into_iter()
+                                .map(|(range, span)| quote_completion(&token, range, span, offset))
+                                .collect()
+                        }
+                    })
                 }
                 CompletionState::Flag(_) => fuzzy_match(
                     token.content.trim_start_matches('-'),
@@ -5282,7 +6828,9 @@ pub fn complete_command_args(
         TokenKind::Expansion(ExpansionKind::Variable) => {
             complete_variable_expansion(&token.content, offset + token.content_start)
         }
-        TokenKind::Expansion(ExpansionKind::Unicode) => Vec::new(),
+        TokenKind::Expansion(ExpansionKind::Unicode | ExpansionKind::Arg) => {
+            CompletionResult::Immediate(Vec::new())
+        }
         TokenKind::Expansion(ExpansionKind::Register) => {
             complete_register_expansion(editor, &token.content, offset + token.content_start)
         }
@@ -5345,7 +6893,7 @@ fn complete_expand(
     token: &Token,
     completer: Option<&Completer>,
     offset: usize,
-) -> Vec<ui::prompt::Completion> {
+) -> CompletionResult {
     use command_line::{ExpansionKind, Tokenizer};
 
     let mut start = 0;
@@ -5390,15 +6938,20 @@ fn complete_expand(
 
     match completer {
         // If no expansions were found and an argument is being completed,
-        Some(completer) if start == 0 => completer(editor, &token.content)
-            .into_iter()
-            .map(|(range, span)| quote_completion(token, range, span, offset))
-            .collect(),
-        _ => Vec::new(),
+        Some(completer) if start == 0 => completer(editor, &token.content).map({
+            let token = token.clone().into_owned();
+            move |completions| {
+                completions
+                    .into_iter()
+                    .map(|(range, span)| quote_completion(&token, range, span, offset))
+                    .collect()
+            }
+        }),
+        _ => CompletionResult::Immediate(Vec::new()),
     }
 }
 
-fn complete_variable_expansion(content: &str, offset: usize) -> Vec<ui::prompt::Completion> {
+fn complete_variable_expansion(content: &str, offset: usize) -> CompletionResult {
     use expansion::Variable;
 
     fuzzy_match(
@@ -5411,11 +6964,7 @@ fn complete_variable_expansion(content: &str, offset: usize) -> Vec<ui::prompt::
     .collect()
 }
 
-fn complete_register_expansion(
-    editor: &Editor,
-    content: &str,
-    offset: usize,
-) -> Vec<ui::prompt::Completion> {
+fn complete_register_expansion(editor: &Editor, content: &str, offset: usize) -> CompletionResult {
     let register_names: Vec<String> = editor
         .registers
         .iter_preview()
@@ -5427,7 +6976,7 @@ fn complete_register_expansion(
         .collect()
 }
 
-fn complete_expansion_kind(content: &str, offset: usize) -> Vec<ui::prompt::Completion> {
+fn complete_expansion_kind(content: &str, offset: usize) -> CompletionResult {
     use command_line::ExpansionKind;
 
     fuzzy_match(
@@ -5522,10 +7071,11 @@ fn reload_history(
     }
 
     if cx.editor.config().persistence.old_files {
-        cx.editor.old_file_locs = HashMap::from_iter(
+        // what other instances wrote since, over what this one noted
+        cx.editor.old_file_locs.extend(
             persistence::read_file_history()
                 .into_iter()
-                .map(|entry| (entry.path.clone(), (entry.view_position, entry.selection))),
+                .map(|entry| (entry.path, (entry.view_position, entry.selection))),
         );
         let file_trim = cx.editor.config().persistence.old_files_trim;
         cx.jobs.add(
@@ -5589,18 +7139,18 @@ fn explorer_typable(
         plugin_manager: cx.plugin_manager.clone(),
     };
     f(&mut cx);
+    // what the command asks of the compositor happens after the current event
+    for callback in cx.callback {
+        compositor::defer(callback);
+    }
     Ok(())
 }
 
-fn explorer_toggle(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
+fn explorer(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
     }
-    explorer_typable(cx, crate::commands::explorer_toggle)
+    explorer_typable(cx, crate::commands::explorer)
 }
 
 fn explorer_focus(
@@ -5614,28 +7164,6 @@ fn explorer_focus(
     explorer_typable(cx, crate::commands::explorer_focus)
 }
 
-fn explorer_left(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
-    if event != PromptEvent::Validate {
-        return Ok(());
-    }
-    explorer_typable(cx, crate::commands::explorer_left)
-}
-
-fn explorer_right(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
-    if event != PromptEvent::Validate {
-        return Ok(());
-    }
-    explorer_typable(cx, crate::commands::explorer_right)
-}
-
 fn explorer_float(
     cx: &mut compositor::Context,
     _args: Args,
@@ -5645,30 +7173,6 @@ fn explorer_float(
         return Ok(());
     }
     explorer_typable(cx, crate::commands::explorer_float)
-}
-
-fn explorer_float_toggle(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
-    if event != PromptEvent::Validate {
-        return Ok(());
-    }
-    explorer_typable(cx, crate::commands::explorer_float_toggle)
-}
-
-fn explorer_float_reset(
-    cx: &mut compositor::Context,
-    _args: Args,
-    event: PromptEvent,
-) -> anyhow::Result<()> {
-    if event != PromptEvent::Validate {
-        return Ok(());
-    }
-    cx.editor.explorer_panel.floating_geometry = None;
-    helix_view::explorer::save_floating_geometry(None)?;
-    Ok(())
 }
 
 fn explorer_refresh(
@@ -5716,4 +7220,34 @@ fn explorer_width(
     cx.editor
         .set_status(format!("Explorer width set to {width} columns"));
     Ok(())
+}
+
+#[cfg(test)]
+mod plugin_command_doc_tests {
+    use super::*;
+
+    /// The help below `:` for a plugin's command: its description and arguments.
+    #[test]
+    fn a_plugin_command_has_its_help() {
+        let commands = vec![
+            helix_plugin::types::CommandMetadata {
+                name: "tasks-new".to_string(),
+                doc: "PlainTasks: New task".to_string(),
+                args: None,
+                hidden: false,
+            },
+            helix_plugin::types::CommandMetadata {
+                name: "greet".to_string(),
+                doc: "Say hello".to_string(),
+                args: Some("<name>".to_string()),
+                hidden: false,
+            },
+        ];
+        let doc: Option<String> = plugin_command_doc(&commands, "tasks-new").map(Cow::into_owned);
+        assert_eq!(doc, Some("PlainTasks: New task".to_string()));
+        let doc: Option<String> = plugin_command_doc(&commands, "greet you").map(Cow::into_owned);
+        assert_eq!(doc, Some("Say hello\nArguments: <name>".to_string()));
+        let doc: Option<String> = plugin_command_doc(&commands, "nope").map(Cow::into_owned);
+        assert_eq!(doc, None);
+    }
 }

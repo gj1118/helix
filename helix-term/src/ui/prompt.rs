@@ -1,15 +1,22 @@
 use crate::compositor::{Component, Compositor, Context, Event, EventResult};
-use crate::{alt, ctrl, key, shift, ui};
+use crate::plugin_events;
+use crate::ui::completers::CompletionResult;
+use crate::{alt, ctrl, job, key, shift, ui};
 use arc_swap::ArcSwap;
 use helix_core::syntax;
+use helix_event::TaskController;
+use helix_plugin::{EventType, EventValue};
 use helix_view::document::Mode;
 use helix_view::input::KeyEvent;
 use helix_view::keyboard::KeyCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{borrow::Cow, ops::RangeFrom};
 use tui::buffer::Buffer as Surface;
 use tui::text::Span;
-use tui::widgets::{Block, BorderType, Widget};
+use tui::widgets::{Block, Widget};
 
 use helix_core::{
     unicode::segmentation::{GraphemeCursor, UnicodeSegmentation},
@@ -25,9 +32,19 @@ use helix_view::{
 type PromptCharHandler = Box<dyn Fn(&mut Prompt, char, &Context)>;
 
 pub type Completion = (RangeFrom<usize>, Span<'static>);
-type CompletionFn = Box<dyn FnMut(&Editor, &str) -> Vec<Completion>>;
+type CompletionFn = Box<dyn FnMut(&Editor, &str) -> CompletionResult>;
 type CallbackFn = Box<dyn FnMut(&mut Context, &str, PromptEvent)>;
 pub type DocFn = Box<dyn Fn(&str) -> Option<Cow<str>>>;
+
+/// How long to wait for deferred completions before falling back to asynchronous delivery.
+///
+/// Deferred completions which finish within this window behave exactly like immediate ones,
+/// so the completion menu does not flicker on fast filesystems. The prompt never blocks
+/// longer than this.
+const DEFERRED_COMPLETION_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// The longest line (in bytes) highlighted as its language, see `Prompt::highlight_language`.
+const MAX_HIGHLIGHTED_LINE: usize = 4096;
 
 pub struct Prompt {
     prompt: Cow<'static, str>,
@@ -44,10 +61,31 @@ pub struct Prompt {
     history_register: Option<char>,
     history_pos: Option<usize>,
     completion_fn: CompletionFn,
+    /// Cancels background work computing deferred completions when they are no longer needed.
+    task_controller: TaskController,
+    /// The receiving end for completions currently being computed on a background thread.
+    ///
+    /// Swapping this out in [Self::recalculate_completion] is what guarantees that stale
+    /// results are never delivered: a pending background task can only fill the receiver
+    /// that was created alongside it.
+    deferred_completion: Option<Receiver<Vec<Completion>>>,
+    /// The id of the deferred completion task currently in flight, if any.
+    ///
+    /// At most one background task runs per prompt: cancellation cannot interrupt a task
+    /// stuck in a blocking syscall, so instead of stacking up a new thread per keystroke,
+    /// recalculations that arrive while a task is in flight only set
+    /// [Self::pending_recalculation] and run once the task finishes.
+    deferred_task: Option<usize>,
+    /// Whether the line changed while a deferred completion task was in flight, requiring
+    /// a new recalculation once it finishes.
+    pending_recalculation: bool,
     callback_fn: CallbackFn,
     pub doc_fn: DocFn,
     next_char_handler: Option<PromptCharHandler>,
     language: Option<(&'static str, Arc<ArcSwap<syntax::Loader>>)>,
+    /// What the plugins heard of this prompt (`prompt_open`, `prompt_change`,
+    /// `prompt_close`); `None` for a prompt inside another component (a picker's).
+    plugin_report: Option<PluginReport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,7 +122,7 @@ impl Prompt {
     pub fn new(
         prompt: Cow<'static, str>,
         history_register: Option<char>,
-        completion_fn: impl FnMut(&Editor, &str) -> Vec<Completion> + 'static,
+        completion_fn: impl FnMut(&Editor, &str) -> CompletionResult + 'static,
         callback_fn: impl FnMut(&mut Context, &str, PromptEvent) + 'static,
     ) -> Self {
         Self {
@@ -100,10 +138,62 @@ impl Prompt {
             history_register,
             history_pos: None,
             completion_fn: Box::new(completion_fn),
+            task_controller: TaskController::new(),
+            deferred_completion: None,
+            deferred_task: None,
+            pending_recalculation: false,
             callback_fn: Box::new(callback_fn),
             doc_fn: Box::new(|_| None),
             next_char_handler: None,
             language: None,
+            plugin_report: Some(PluginReport::default()),
+        }
+    }
+
+    /// A prompt inside another component (a picker's filter): the plugins do not hear of it.
+    pub fn without_plugin_events(mut self) -> Self {
+        self.plugin_report = None;
+        self
+    }
+
+    /// Tells the plugins that the prompt is open, once.
+    pub(crate) fn report_open(&mut self) {
+        let Some(report) = self.plugin_report.as_mut().filter(|r| r.line.is_none()) else {
+            return;
+        };
+        report.line = Some(self.line.clone());
+        plugin_events::queue_fields(
+            EventType::OnPromptOpen,
+            prompt_fields(&self.prompt, self.history_register, &self.line),
+        );
+    }
+
+    /// Tells the plugins what changed: the text, or that the prompt closed.
+    fn report_changes(&mut self) {
+        let Some(report) = self.plugin_report.as_mut() else {
+            return;
+        };
+        if report.closed || report.line.is_none() {
+            return;
+        }
+        if let Some((accepted, text)) = report.closing.take() {
+            report.closed = true;
+            let mut fields = prompt_fields(&self.prompt, self.history_register, &text);
+            fields.push(("accepted", EventValue::Bool(accepted)));
+            plugin_events::queue_fields(EventType::OnPromptClose, fields);
+        } else if report.line.as_deref() != Some(self.line.as_str()) {
+            report.line = Some(self.line.clone());
+            plugin_events::queue_fields(
+                EventType::OnPromptChange,
+                prompt_fields(&self.prompt, self.history_register, &self.line),
+            );
+        }
+    }
+
+    /// Records that the prompt closes, accepted with `text` or not.
+    fn closing(&mut self, accepted: bool, text: &str) {
+        if let Some(report) = self.plugin_report.as_mut() {
+            report.closing = Some((accepted, text.to_string()));
         }
     }
 
@@ -123,6 +213,13 @@ impl Prompt {
         self.line = line;
         self.cursor = cursor;
         self.recalculate_completion(editor);
+    }
+
+    /// Replaces the line, with the cursor at its end, without computing completions.
+    #[cfg(test)]
+    pub(crate) fn set_line_unchecked(&mut self, line: String) {
+        self.cursor = line.len();
+        self.line = line;
     }
 
     pub fn with_language(
@@ -156,8 +253,92 @@ impl Prompt {
     }
 
     pub fn recalculate_completion(&mut self, editor: &Editor) {
+        // Invalidate any in-flight deferred completion: canceling the task stops background
+        // work early, while dropping the receiver guarantees stale results are unreachable
+        // even if the task has already finished.
+        let handle = self.task_controller.restart();
+        self.deferred_completion = None;
+
         self.exit_selection();
-        self.completion = (self.completion_fn)(editor, &self.line);
+
+        // we limit ourselves to 1 deferred task at a time. In case a deferred task
+        // is still running, indicate the desire to recalculate, then return early.
+        if self.deferred_task.is_some() {
+            self.pending_recalculation = true;
+            self.completion.clear();
+            return;
+        }
+        self.pending_recalculation = false;
+
+        match (self.completion_fn)(editor, &self.line) {
+            CompletionResult::Immediate(completion) => self.completion = completion,
+            CompletionResult::Deferred(compute) => {
+                // Make deferred tasks globally unique within a prompt.
+                static NEXT_TASK_ID: AtomicUsize = AtomicUsize::new(0);
+                let task = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+                self.deferred_task = Some(task);
+
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                tokio::task::spawn_blocking(move || {
+                    let completion = compute(&handle);
+                    if !handle.is_canceled() {
+                        let _ = tx.send(completion);
+                    }
+                    // we always notify the prompt of completion, even on cancellation,
+                    // in case we need to enque a new task. This keeps concurrency<=1.
+                    job::dispatch_blocking(move |editor, compositor| {
+                        // The prompt is a layer of its own, or wrapped in the cmdline popup.
+                        // Task ids are unique, so only the prompt that spawned the task acts.
+                        if let Some(prompt) = compositor.find::<Prompt>() {
+                            prompt.handle_deferred_completion(task, editor);
+                        }
+                        if let Some(popup) = compositor.find::<ui::CmdlinePopup>() {
+                            popup.prompt_mut().handle_deferred_completion(task, editor);
+                        }
+                    });
+                });
+
+                // Avoid prompt flickering by eagerly waiting on fast deferred tasks.
+                match rx.recv_timeout(DEFERRED_COMPLETION_TIMEOUT) {
+                    Ok(completion) => {
+                        // ensure the callback handler returns early
+                        self.deferred_task = None;
+                        self.completion = completion;
+                    }
+                    Err(_) => {
+                        self.completion.clear();
+                        self.deferred_completion = Some(rx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the results of the deferred completion in flight, if any, without starting a new
+    /// one. The task itself still finishes (it may be stuck in a blocking syscall) and clears
+    /// [Self::deferred_task] when it does.
+    fn discard_deferred_completion(&mut self) {
+        self.task_controller.cancel();
+        self.deferred_completion = None;
+        self.pending_recalculation = false;
+    }
+
+    fn handle_deferred_completion(&mut self, task: usize, editor: &Editor) {
+        // Defend against already-consumed or cancelled completions
+        if self.deferred_task != Some(task) {
+            return;
+        }
+        self.deferred_task = None;
+        if self.pending_recalculation {
+            // completion has been rendered stale in the time it took to execute.
+            self.recalculate_completion(editor);
+            helix_event::request_redraw();
+        } else if let Some(rx) = self.deferred_completion.take() {
+            if let Ok(completion) = rx.try_recv() {
+                self.completion = completion;
+                helix_event::request_redraw();
+            }
+        }
     }
 
     /// Compute the cursor position after applying movement
@@ -423,6 +604,21 @@ impl Prompt {
         &self.prompt
     }
 
+    /// The label drawn before the input on the bottom line: the generic labels of the
+    /// command line and search are shown as the traditional `:` and `/` with the bottom
+    /// command line.
+    fn label(&self, editor: &Editor) -> &str {
+        if editor.config().cmdline.style == CmdlineStyle::Bottom {
+            match &*self.prompt {
+                "Cmdline" => ":",
+                "Search" => "/",
+                prompt => prompt,
+            }
+        } else {
+            &self.prompt
+        }
+    }
+
     /// Get the current anchor position for horizontal scrolling
     pub fn anchor(&self) -> usize {
         self.anchor
@@ -438,9 +634,76 @@ impl Prompt {
         self.truncate_end
     }
 
+    /// The column of the cursor in the input drawn `line_width` columns wide from the scroll
+    /// anchor (see [`Self::update_scroll_anchor`]), with the ellipses of a truncated line.
+    pub(crate) fn cursor_offset(&self, line_width: usize) -> usize {
+        let anchor = if self.anchor <= self.cursor && self.line.is_char_boundary(self.anchor) {
+            self.anchor
+        } else {
+            0
+        };
+        let mut col = self.line[anchor..self.cursor].width();
+
+        // ensure the cursor does not go beyond the ellipsis at the end
+        if self.truncate_end && col >= line_width {
+            col = col.saturating_sub(1);
+        }
+
+        // the first grapheme shown is replaced by the ellipsis at the start
+        if self.truncate_start && self.cursor == anchor {
+            col += self.line[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, |g| g.width());
+        }
+        col
+    }
+
+    /// The language the line is highlighted as (`with_language`), `None` for a line too long
+    /// for it: the line is parsed for every frame, and megabytes pasted into the prompt (a
+    /// register, a bracketed paste) took all of the editor's time. Such a line is shown
+    /// plain.
+    fn highlight_language(&self) -> Option<&(&'static str, Arc<ArcSwap<syntax::Loader>>)> {
+        self.language
+            .as_ref()
+            .filter(|_| self.line.len() <= MAX_HIGHLIGHTED_LINE)
+    }
+
+    /// The style of each byte of the line, highlighted as its language (`with_language`);
+    /// `None` without a language, or when the highlighted text is not the line as it is.
+    pub(crate) fn highlighted_line_styles(
+        &self,
+        editor: &Editor,
+    ) -> Option<Vec<helix_view::graphics::Style>> {
+        let (language, loader) = self.highlight_language()?;
+        let text: tui::text::Text = crate::ui::markdown::highlighted_code_block(
+            &self.line,
+            language,
+            Some(&editor.theme),
+            &loader.load(),
+            None,
+        );
+        // One line, whose text is the line's: then each byte of the line has a style.
+        let [line] = text.lines.as_slice() else {
+            return None;
+        };
+        let mut styles = Vec::with_capacity(self.line.len());
+        let mut highlighted = String::with_capacity(self.line.len());
+        for span in &line.0 {
+            styles.extend(std::iter::repeat_n(span.style, span.content.len()));
+            highlighted.push_str(&span.content);
+        }
+        (highlighted == *self.line).then_some(styles)
+    }
+
     /// Update the anchor position for horizontal scrolling based on cursor and available width.
     /// This should be called before rendering when the popup needs to handle its own scrolling.
     pub fn update_scroll_anchor(&mut self, line_width: usize) {
+        // The line may have been replaced since the anchor was set (history, completion):
+        // an anchor past its end or inside a character would make the slicing below panic.
+        if !self.line.is_char_boundary(self.anchor) {
+            self.anchor = 0;
+        }
         if self.line.width() < line_width {
             self.anchor = 0;
         } else if self.cursor <= self.anchor {
@@ -500,10 +763,14 @@ impl Prompt {
         let background = theme.get("ui.background");
         // completion
 
+        if area.height == 0 {
+            return;
+        }
+
         let max_len = self
             .completion
             .iter()
-            .map(|(_, completion)| completion.content.len() as u16)
+            .map(|(_, completion)| completion.content.width().min(u16::MAX as usize) as u16)
             .max()
             .unwrap_or(BASE_WIDTH)
             .max(BASE_WIDTH);
@@ -582,18 +849,27 @@ impl Prompt {
                 completion_area.x,
                 completion_area
                     .y
-                    .saturating_sub(height + vertical_padding * 2),
+                    .saturating_sub(height.saturating_add(vertical_padding * 2)),
                 max_width,
-                height + vertical_padding * 2,
+                height.saturating_add(vertical_padding * 2),
             ));
 
             let background = theme.get("ui.help");
-            surface.clear_with(area, background);
+            // Only inside the border, like the other popups (see `clear_bordered`): the
+            // border takes the help's colors but not its background.
+            crate::ui::clear_bordered(
+                surface,
+                area,
+                background,
+                !crate::ui::border_cells_take_background(&cx.editor.config()),
+            );
+            let mut border_style = background;
+            border_style.bg = None;
 
-            let border_type = BorderType::new(cx.editor.config().rounded_corners);
+            let border_type = crate::ui::border_type(&cx.editor.config());
             let block = Block::bordered()
                 // .title(self.title.as_str())
-                .border_style(background)
+                .border_style(border_style)
                 .border_type(border_type);
 
             let inner = block.inner(area).inner(Margin::horizontal(1));
@@ -605,22 +881,12 @@ impl Prompt {
         let line = area.height - 1;
         surface.clear_with(area.clip_top(line), background);
         // render buffer text
-        // Map generic labels to traditional bottom-style symbols
-        let label = if cx.editor.config().cmdline.style == CmdlineStyle::Bottom {
-            if self.prompt == "Cmdline" {
-                ":"
-            } else if self.prompt == "Search" {
-                "/"
-            } else {
-                &self.prompt
-            }
-        } else {
-            &self.prompt
-        };
+        let label = self.label(cx.editor);
         surface.set_string(area.x, area.y + line, label, prompt_color);
 
-        let label_len = label.len() as u16;
-        self.line_area = area.clip_left(label_len).clip_top(line).clip_right(2);
+        // In columns, as `cursor` counts them.
+        let label_width = label.width().min(u16::MAX as usize) as u16;
+        self.line_area = area.clip_left(label_width).clip_top(line).clip_right(2);
 
         if self.line.is_empty() {
             self.anchor = 0;
@@ -633,7 +899,7 @@ impl Prompt {
                     suggestion_color,
                 );
             }
-        } else if let Some((language, loader)) = self.language.as_ref() {
+        } else if let Some((language, loader)) = self.highlight_language() {
             let mut text: ui::text::Text = crate::ui::markdown::highlighted_code_block(
                 &self.line,
                 language,
@@ -645,51 +911,7 @@ impl Prompt {
             text.render(self.line_area, surface, cx);
         } else {
             let line_width = self.line_area.width as usize;
-
-            if self.line.width() < line_width {
-                self.anchor = 0;
-            } else if self.cursor <= self.anchor {
-                // Ensure the grapheme under the cursor is in view.
-                self.anchor = self.line[..self.cursor]
-                    .grapheme_indices(true)
-                    .next_back()
-                    .map(|(i, _)| i)
-                    .unwrap_or_default();
-            } else if self.line[self.anchor..self.cursor].width() > line_width {
-                // Set the anchor to the last grapheme cluster before the width is exceeded.
-                let mut width = 0;
-                self.anchor = self.line[..self.cursor]
-                    .grapheme_indices(true)
-                    .rev()
-                    .find_map(|(idx, g)| {
-                        width += g.width();
-                        if width > line_width {
-                            Some(idx + g.len())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-            }
-
-            self.truncate_start = self.anchor > 0;
-            self.truncate_end = self.line[self.anchor..].width() > line_width;
-
-            // if we keep inserting characters just before the end elipsis, we move the anchor
-            // so that those new characters are displayed
-            if self.truncate_end && self.line[self.anchor..self.cursor].width() >= line_width {
-                // Move the anchor forward by one non-zero-width grapheme.
-                self.anchor += self.line[self.anchor..]
-                    .grapheme_indices(true)
-                    .find_map(|(idx, g)| {
-                        if g.width() > 0 {
-                            Some(idx + g.len())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-            }
+            self.update_scroll_anchor(line_width);
 
             surface.set_string_anchored(
                 self.line_area.x,
@@ -704,12 +926,13 @@ impl Prompt {
     }
 }
 
-impl Component for Prompt {
-    fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+impl Prompt {
+    /// Handles an event of the prompt (the plugins hear of it in `handle_event`).
+    fn handle_prompt_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
         let event = match event {
             Event::Paste(data) => {
+                // (this computes the completions again)
                 self.insert_str(data, cx.editor);
-                self.recalculate_completion(cx.editor);
                 return EventResult::Consumed(None);
             }
             Event::Key(event) => *event,
@@ -718,6 +941,13 @@ impl Component for Prompt {
             // through to the editor underneath
             Event::Mouse(_) => return EventResult::Consumed(None),
             _ => return EventResult::Ignored(None),
+        };
+        let Some(event) = super::component_key(
+            cx.editor,
+            helix_view::component_keys::Component::Prompt,
+            event,
+        ) else {
+            return EventResult::Consumed(None);
         };
 
         let close_fn = EventResult::Consumed(Some(Box::new(|compositor: &mut Compositor, _| {
@@ -728,6 +958,8 @@ impl Component for Prompt {
         match event {
             ctrl!('c') | key!(Esc) => {
                 (self.callback_fn)(cx, &self.line, PromptEvent::Abort);
+                let line = self.line.clone();
+                self.closing(false, &line);
                 return close_fn;
             }
             alt!('b') | ctrl!(Left) => self.move_cursor(Movement::BackwardWord(1)),
@@ -811,6 +1043,8 @@ impl Component for Prompt {
                     };
 
                     (self.callback_fn)(cx, input, PromptEvent::Validate);
+                    let input = input.to_string();
+                    self.closing(true, &input);
 
                     return close_fn;
                 }
@@ -839,6 +1073,9 @@ impl Component for Prompt {
             }
             ctrl!('q') => self.exit_selection(),
             ctrl!('r') => {
+                // The register list replaces the completions: a deferred completion
+                // finishing later must not overwrite it.
+                self.discard_deferred_completion();
                 self.completion = cx
                     .editor
                     .registers
@@ -871,50 +1108,146 @@ impl Component for Prompt {
 
         EventResult::Consumed(None)
     }
+}
+
+impl Component for Prompt {
+    fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+        self.report_open();
+        let result = self.handle_prompt_event(event, cx);
+        self.report_changes();
+        result
+    }
 
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
+        self.report_open();
         self.render_prompt(area, surface, cx)
     }
 
     fn cursor(&self, area: Rect, editor: &Editor) -> (Option<Position>, CursorKind) {
-        // Use the same label logic used in render_prompt so the cursor aligns with what is drawn.
-        // When using the traditional bottom cmdline, we draw ":" for Cmdline and "/" for Search.
-        let effective_label_len: u16 = if editor.config().cmdline.style == CmdlineStyle::Bottom {
-            if self.prompt == "Cmdline" || self.prompt == "Search" {
-                1
-            } else {
-                self.prompt.len() as u16
-            }
-        } else {
-            // Popup style renders no textual label inside the input area.
-            0
-        };
+        // The label `render_prompt` draws, so that the cursor aligns with what is drawn (a
+        // prompt pushed directly has its label whatever the command line style).
+        let label = self.label(editor);
+        let label_width = label.width().min(u16::MAX as usize) as u16;
 
         let area = area
-            .clip_left(effective_label_len)
-            .clip_right(if effective_label_len == 0 { 2 } else { 0 });
+            .clip_left(label_width)
+            .clip_right(if label.is_empty() { 2 } else { 0 });
 
-        let mut col = area.left() as usize + self.line[self.anchor..self.cursor].width();
-
-        // ensure the cursor does not go beyond elipses
-        if self.truncate_end
-            && self.line[self.anchor..self.cursor].width() >= self.line_area.width as usize
-        {
-            col -= 1;
-        }
-
-        if self.truncate_start && self.cursor == self.anchor {
-            col += self.line[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, |g| g.width());
-        }
-
-        let line = area.height as usize - 1;
+        let col = area.left() as usize + self.cursor_offset(self.line_area.width as usize);
+        let line = (area.height as usize).saturating_sub(1);
 
         (
             Some(Position::new(area.y as usize + line, col)),
             editor.config().cursor_shape.from_mode(Mode::Insert),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(line: &str) -> Prompt {
+        let mut prompt = Prompt::new("".into(), None, ui::completers::none, |_, _, _| {});
+        prompt.set_line_unchecked(line.to_owned());
+        prompt
+    }
+
+    #[test]
+    fn a_very_long_line_is_not_highlighted() {
+        let loader = Arc::new(ArcSwap::from_pointee(
+            helix_core::config::default_lang_loader(),
+        ));
+        let mut prompt = prompt("fn x() {}").with_language("rust", loader);
+        assert!(prompt.highlight_language().is_some());
+        prompt.set_line_unchecked("x".repeat(MAX_HIGHLIGHTED_LINE));
+        assert!(prompt.highlight_language().is_some());
+        // megabytes pasted in: parsed for every frame otherwise
+        prompt.set_line_unchecked("x".repeat(MAX_HIGHLIGHTED_LINE + 1));
+        assert!(prompt.highlight_language().is_none());
+        prompt.set_line_unchecked("(".repeat(4 << 20));
+        assert!(prompt.highlight_language().is_none());
+        assert_eq!(prompt.line().len(), 4usize << 20);
+    }
+
+    #[test]
+    fn scrolling_follows_the_cursor_on_wide_text() {
+        let mut prompt = prompt(&"日本語".repeat(20));
+        prompt.update_scroll_anchor(10);
+        assert!(prompt.truncate_start());
+        let visible = &prompt.line()[prompt.anchor()..];
+        assert!(visible.width() <= 10, "{visible}");
+    }
+
+    #[test]
+    fn a_stale_anchor_is_never_used_to_slice_the_line() {
+        let mut prompt = prompt(&"x".repeat(40));
+        prompt.update_scroll_anchor(10);
+        assert!(prompt.anchor() > 0);
+        // The line is replaced (history, completion) by one where the old anchor falls
+        // inside a character, or past the end.
+        for line in ["é".repeat(40), "y".repeat(3)] {
+            prompt.anchor = 39;
+            prompt.set_line_unchecked(line);
+            prompt.update_scroll_anchor(10);
+            assert!(prompt.line().is_char_boundary(prompt.anchor()));
+        }
+    }
+}
+
+/// What the plugins heard of a prompt.
+#[derive(Default)]
+struct PluginReport {
+    /// The text they heard of: `None` until `prompt_open`.
+    line: Option<String>,
+    /// Set when the prompt closes, accepted or not, with the text.
+    closing: Option<(bool, String)>,
+    /// `prompt_close` was sent.
+    closed: bool,
+}
+
+/// What a prompt is for, from its label: `"search"`, `"command"`, `"select"`, `"split"`,
+/// `"keep"`, `"remove"`, `"replace"`, `"shell"`, or `"other"`.
+fn prompt_kind(label: &str) -> &'static str {
+    match label {
+        "Search" | "search:" | "rsearch:" => "search",
+        "Cmdline" | ":" => "command",
+        "select:" => "select",
+        "split:" => "split",
+        "keep:" => "keep",
+        "remove:" => "remove",
+        "replace:" => "replace",
+        "pipe:" | "pipe-to:" | "insert-output:" | "append-output:" | "keep-pipe:" => "shell",
+        _ => "other",
+    }
+}
+
+fn prompt_fields(
+    label: &str,
+    history_register: Option<char>,
+    text: &str,
+) -> Vec<(&'static str, EventValue)> {
+    let mut fields = vec![
+        ("prompt", EventValue::Str(label.to_string())),
+        ("kind", EventValue::Str(prompt_kind(label).to_string())),
+        ("text", EventValue::Str(text.to_string())),
+    ];
+    if let Some(register) = history_register {
+        fields.push(("register", EventValue::Str(register.to_string())));
+    }
+    fields
+}
+
+impl Drop for Prompt {
+    /// A prompt closed some other way (another layer replaced it): the plugins hear that it
+    /// closed, not accepted.
+    fn drop(&mut self) {
+        if let Some(report) = &self.plugin_report {
+            if report.line.is_some() && !report.closed && report.closing.is_none() {
+                let line = self.line.clone();
+                self.closing(false, &line);
+            }
+        }
+        self.report_changes();
     }
 }

@@ -50,7 +50,12 @@ fn vte_version() -> Option<usize> {
 #[derive(Debug, Default, Clone, Copy)]
 struct Capabilities {
     kitty_keyboard: KittyKeyboardSupport,
+    /// kitty's multiple cursors protocol, with secondary cursors following the main cursor's
+    /// shape.
+    kitty_multi_cursor: bool,
     synchronized_output: bool,
+    /// Images with the kitty graphics protocol (only when asked: [`Config::query_kitty_graphics`]).
+    kitty_graphics: bool,
     true_color: bool,
     extended_underlines: bool,
     /// OSC11 / OSC111 - change the terminal's background color.
@@ -104,6 +109,10 @@ impl TerminaBackend {
         // HACK: emitting OSC11 / OSC111 seems to break SGR and cause flickering in tmux.
         capabilities.dynamic_background_color = std::env::var_os("TMUX").is_none();
 
+        if config.query_kitty_graphics {
+            capabilities.kitty_graphics = query_kitty_graphics(Duration::from_millis(500));
+        }
+
         capabilities.kitty_keyboard = match config.kitty_keyboard_protocol {
             KittyKeyboardProtocolConfig::Disabled => KittyKeyboardSupport::None,
             KittyKeyboardProtocolConfig::Enabled => KittyKeyboardSupport::Full,
@@ -120,13 +129,16 @@ impl TerminaBackend {
         // If we only receive the device attributes then we know it is not.
         write!(
             terminal,
-            "{}{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}{}",
             // Synchronized output
             Csi::Mode(csi::Mode::QueryDecPrivateMode(csi::DecPrivateMode::Code(
                 csi::DecPrivateModeCode::SynchronizedOutput
             ))),
             // Mode 2031 theme updates. Query the current theme.
             Csi::Mode(csi::Mode::QueryTheme),
+            // kitty's multiple cursors protocol: a supporting terminal lists what it supports.
+            // <https://sw.kovidgoyal.net/kitty/multiple-cursors-protocol/>
+            Csi::Cursor(csi::Cursor::QueryCursorShape),
             // True color and while we're at it, extended underlines:
             // <https://github.com/termstandard/colors?tab=readme-ov-file#querying-the-terminal>
             Csi::Sgr(csi::Sgr::Background(TEST_COLOR.into())),
@@ -164,6 +176,9 @@ impl TerminaBackend {
                     }
                     Event::Csi(Csi::Mode(csi::Mode::ReportTheme(mode))) => {
                         capabilities.theme_mode = Some(mode.into());
+                    }
+                    Event::Csi(Csi::Cursor(csi::Cursor::CursorShapeQueryResponse(supported))) => {
+                        capabilities.kitty_multi_cursor = multi_cursor_supported(&supported);
                     }
                     Event::Osc(Osc::ChangeDynamicColors(
                         osc::DynamicColorNumber::TextBackgroundColor,
@@ -453,6 +468,7 @@ impl Backend for TerminaBackend {
 
     fn restore(&mut self) -> io::Result<()> {
         self.set_pointer_shape("")?;
+        self.set_multiple_cursors(&[])?;
         self.disable_extensions()?;
         self.disable_mouse_capture()?;
         write!(
@@ -574,6 +590,13 @@ impl Backend for TerminaBackend {
         )
     }
 
+    fn set_multiple_cursors(&mut self, cursors: &[(u16, u16)]) -> io::Result<()> {
+        if !self.capabilities.kitty_multi_cursor {
+            return Ok(());
+        }
+        write!(self.terminal, "{}", secondary_cursors_sequence(cursors))
+    }
+
     fn set_cursor(&mut self, x: u16, y: u16) -> io::Result<()> {
         let col = OneBased::from_zero_based(x);
         let line = OneBased::from_zero_based(y);
@@ -609,12 +632,44 @@ impl Backend for TerminaBackend {
         self.terminal.flush()
     }
 
+    fn write_raw(&mut self, x: u16, y: u16, bytes: &[u8]) -> io::Result<()> {
+        self.set_cursor(x, y)?;
+        self.terminal.write_all(bytes)
+    }
+
+    fn cell_size(&self) -> Option<(u16, u16)> {
+        let size = self.terminal.get_dimensions().ok()?;
+        let (width, height) = (size.pixel_width?, size.pixel_height?);
+        if size.cols == 0 || size.rows == 0 || width == 0 || height == 0 {
+            return None;
+        }
+        Some(((width / size.cols).max(1), (height / size.rows).max(1)))
+    }
+
+    fn supports_kitty_graphics(&self) -> bool {
+        self.capabilities.kitty_graphics
+    }
+
     fn supports_true_color(&self) -> bool {
         self.capabilities.true_color
     }
 
     fn get_theme_mode(&self) -> Option<theme::Mode> {
         self.capabilities.theme_mode
+    }
+
+    fn push_title(&mut self) -> io::Result<()> {
+        // XTPUSHTITLE: the window title (2) on the title stack
+        write!(self.terminal, "\x1b[22;2t")
+    }
+
+    fn set_title(&mut self, title: &str) -> io::Result<()> {
+        write!(self.terminal, "{}", Osc::SetWindowTitle(title))
+    }
+
+    fn pop_title(&mut self) -> io::Result<()> {
+        // XTPOPTITLE: the window title (2) from the title stack
+        write!(self.terminal, "\x1b[23;2t")
     }
 
     fn set_pointer_shape(&mut self, name: &str) -> io::Result<()> {
@@ -649,6 +704,7 @@ impl Drop for TerminaBackend {
         // Avoid resetting the terminal while panicking because we set a panic hook above in
         // `Self::new`.
         if !std::thread::panicking() {
+            let _ = self.set_multiple_cursors(&[]);
             let _ = self.disable_extensions();
             let _ = self.disable_mouse_capture();
             let _ = write!(
@@ -666,6 +722,110 @@ impl Drop for TerminaBackend {
             // panicking.
         }
     }
+}
+
+impl TerminaBackend {
+    /// Whether the terminal draws secondary cursors itself (kitty's multiple cursors protocol),
+    /// see [`Backend::set_multiple_cursors`].
+    pub fn supports_kitty_multi_cursor(&self) -> bool {
+        self.capabilities.kitty_multi_cursor
+    }
+}
+
+/// Whether a terminal answering the multiple cursors query with `supported` can draw secondary
+/// cursors the way Helix asks for them: in the shape of the main cursor.
+/// The kitty graphics protocol's query: a terminal that has the protocol answers it (`OK`),
+/// then all answer the request for the primary device attributes.
+/// <https://sw.kovidgoyal.net/kitty/graphics-protocol/#querying-support-and-available-transmission-mediums>
+const KITTY_GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+
+/// Whether the terminal shows images with the kitty graphics protocol. It is asked on the
+/// terminal device itself (in raw mode), before anything reads it: the answer is an APC
+/// sequence, which the event parser would take for key presses. `false` without an answer
+/// within `timeout`.
+#[cfg(unix)]
+fn query_kitty_graphics(timeout: std::time::Duration) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use std::io::Read as _;
+
+    let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return false;
+    };
+    if tty.write_all(KITTY_GRAPHICS_QUERY).is_err() {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut answer = Vec::new();
+    loop {
+        if let Some(supported) = kitty_graphics_answer(&answer) {
+            log::debug!("kitty graphics protocol: {supported}");
+            return supported;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            log::debug!("No answer about the kitty graphics protocol within {timeout:?}");
+            return false;
+        }
+        let left = Timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        let mut fds = [PollFd::new(&tty, PollFlags::IN)];
+        match poll(&mut fds, Some(&left)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                let mut bytes = [0; 256];
+                match tty.read(&mut bytes) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(read) => answer.extend_from_slice(&bytes[..read]),
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn query_kitty_graphics(_timeout: std::time::Duration) -> bool {
+    false
+}
+
+/// What the answers to [`KITTY_GRAPHICS_QUERY`] read so far say: nothing until the device
+/// attributes (the last answer) came.
+fn kitty_graphics_answer(bytes: &[u8]) -> Option<bool> {
+    let find = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle);
+    let attributes = find(b"\x1b[?")?;
+    bytes[attributes..].contains(&b'c').then_some(())?;
+    Some(find(b"\x1b_Gi=31;OK").is_some_and(|ok| ok < attributes))
+}
+
+fn multi_cursor_supported(supported: &[csi::MultiCursorCapability]) -> bool {
+    supported.contains(&csi::MultiCursorCapability::FollowMainCursorShape)
+}
+
+/// The escape codes replacing the terminal's secondary cursors with `cursors` (zero-based
+/// `(x, y)` cells), in the main cursor's shape.
+fn secondary_cursors_sequence(cursors: &[(u16, u16)]) -> String {
+    let mut sequence = Csi::Cursor(csi::Cursor::ClearSecondaryCursors).to_string();
+    if !cursors.is_empty() {
+        let positions = cursors
+            .iter()
+            .map(|&(x, y)| (OneBased::from_zero_based(y), OneBased::from_zero_based(x)))
+            .collect();
+        sequence.push_str(
+            &Csi::Cursor(csi::Cursor::SetMultipleCursors {
+                shape: csi::MultiCursorShape::FollowMainCursor,
+                positions,
+            })
+            .to_string(),
+        );
+    }
+    sequence
 }
 
 fn diff_modifiers(from: Modifier, to: Modifier) -> SgrModifiers {
@@ -724,4 +884,66 @@ fn diff_modifiers(from: Modifier, to: Modifier) -> SgrModifiers {
     }
 
     modifiers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer to the kitty graphics query counts once the device attributes came, which
+    /// every terminal sends.
+    #[test]
+    fn the_kitty_graphics_answer() {
+        let yes: Option<bool> = kitty_graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c");
+        assert_eq!(yes, Some(true));
+        // only the attributes: no protocol
+        assert_eq!(kitty_graphics_answer(b"\x1b[?62;22c"), Some(false));
+        // an error instead of OK
+        assert_eq!(
+            kitty_graphics_answer(b"\x1b_Gi=31;EINVAL:bad\x1b\\\x1b[?62c"),
+            Some(false)
+        );
+        // not all there yet
+        assert_eq!(kitty_graphics_answer(b"\x1b_Gi=31;OK\x1b\\"), None);
+        assert_eq!(
+            kitty_graphics_answer(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;2"),
+            None
+        );
+        assert_eq!(kitty_graphics_answer(b""), None);
+    }
+
+    /// The reply kitty documents for the multiple cursors query enables secondary cursors;
+    /// terminals that cannot follow the main cursor's shape (or don't reply) don't get them.
+    #[test]
+    fn multi_cursor_support_needs_the_follow_main_cursor_shape() {
+        use csi::MultiCursorCapability as Capability;
+
+        let kitty = [
+            Capability::BlockShape,
+            Capability::BeamShape,
+            Capability::UnderlineShape,
+            Capability::FollowMainCursorShape,
+            Capability::TextColor,
+            Capability::CursorColor,
+            Capability::QueryCurrentCursors,
+            Capability::QueryColors,
+        ];
+        assert!(multi_cursor_supported(&kitty));
+        assert!(!multi_cursor_supported(&[
+            Capability::BlockShape,
+            Capability::BeamShape
+        ]));
+        assert!(!multi_cursor_supported(&[]));
+    }
+
+    /// The protocol's escape codes: `CSI > 0;4 SP q` removes all secondary cursors, then
+    /// `CSI > 29;2:y:x;... SP q` sets them in the main cursor's shape at one-based `y:x` cells.
+    #[test]
+    fn secondary_cursors_escape_codes() {
+        assert_eq!(secondary_cursors_sequence(&[]), "\x1b[>0;4 q");
+        assert_eq!(
+            secondary_cursors_sequence(&[(0, 0), (4, 1), (79, 23)]),
+            "\x1b[>0;4 q\x1b[>29;2:1:1;2:2:5;2:24:80 q"
+        );
+    }
 }

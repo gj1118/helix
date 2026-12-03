@@ -1,6 +1,5 @@
 use futures_util::{stream::FuturesUnordered, FutureExt};
 use helix_lsp::{
-    block_on,
     lsp::{
         self, CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionTriggerKind,
         DiagnosticSeverity, NumberOrString,
@@ -216,28 +215,30 @@ enum DiagnosticsFormat {
 
 type DiagnosticsPicker = Picker<PickerDiagnostic, DiagnosticStyles>;
 
-fn diag_picker(
+fn flatten_diagnostics(
     editor: &Editor,
     diagnostics: impl IntoIterator<Item = (Uri, Vec<(lsp::Diagnostic, DiagnosticProvider)>)>,
-    format: DiagnosticsFormat,
-) -> DiagnosticsPicker {
-    // TODO: drop current_path comparison and instead use workspace: bool flag?
-
+) -> Vec<PickerDiagnostic> {
     // flatten the map to a vec of (url, diag) pairs
     let mut flat_diag = Vec::new();
     for (uri, diags) in diagnostics {
         flat_diag.reserve(diags.len());
 
         for (diag, provider) in diags {
-            if let Some(ls) = provider
-                .language_server_id()
-                .and_then(|id| editor.language_server_by_id(id))
-            {
+            // a plugin's diagnostics count columns in chars
+            let offset_encoding = match &provider {
+                DiagnosticProvider::Plugin { .. } => Some(OffsetEncoding::Utf32),
+                provider => provider
+                    .language_server_id()
+                    .and_then(|id| editor.language_server_by_id(id))
+                    .map(|ls| ls.offset_encoding()),
+            };
+            if let Some(offset_encoding) = offset_encoding {
                 flat_diag.push(PickerDiagnostic {
                     location: Location {
                         uri: uri.clone(),
                         range: diag.range,
-                        offset_encoding: ls.offset_encoding(),
+                        offset_encoding,
                     },
                     diag,
                 });
@@ -251,6 +252,82 @@ fn diag_picker(
             .unwrap_or(lsp::DiagnosticSeverity::HINT)
             .cmp(&b.diag.severity.unwrap_or(lsp::DiagnosticSeverity::HINT))
     });
+    flat_diag
+}
+
+/// Hashes the diagnostics of `only` (or of all documents when `None`), to notice changes. This
+/// runs on every redraw of a live diagnostics picker, so it hashes no strings: the identity of
+/// each document's list (a publish replaces it), its length and the position, severity and
+/// message length of each diagnostic.
+fn diagnostics_fingerprint(editor: &Editor, only: Option<&Uri>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let lists = editor
+        .diagnostics
+        .iter()
+        .filter(|(uri, _)| only.is_none_or(|only| only == *uri));
+    for (uri, diags) in lists {
+        // The path itself, not an address: a freed allocation can be reused by
+        // another entry. Hashing a path does not allocate.
+        uri.as_path().hash(&mut hasher);
+        diags.len().hash(&mut hasher);
+        for (diag, _) in diags {
+            let severity = match diag.severity {
+                Some(lsp::DiagnosticSeverity::ERROR) => 1u8,
+                Some(lsp::DiagnosticSeverity::WARNING) => 2,
+                Some(lsp::DiagnosticSeverity::INFORMATION) => 3,
+                Some(lsp::DiagnosticSeverity::HINT) => 4,
+                _ => 0,
+            };
+            (
+                diag.range.start.line,
+                diag.range.start.character,
+                diag.range.end.line,
+                diag.range.end.character,
+                severity,
+                // The text, not just its length: a republish updates the list in
+                // place, and a same-length message change must still refresh.
+                diag.message.as_str(),
+            )
+                .hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Makes a diagnostics picker follow `editor.diagnostics`. `only` restricts it to one document.
+fn live_diagnostics(picker: DiagnosticsPicker, only: Option<Uri>) -> DiagnosticsPicker {
+    let rebuild_only = only.clone();
+    picker.with_live_refresh(
+        move |editor| diagnostics_fingerprint(editor, only.as_ref()),
+        Some(Box::new(move |editor, injector| {
+            let diagnostics = editor
+                .diagnostics
+                .iter()
+                .filter(|(uri, _)| rebuild_only.as_ref().is_none_or(|only| only == *uri))
+                .map(|(uri, diags)| (uri.clone(), diags.clone()))
+                .collect::<Vec<_>>();
+            for item in flatten_diagnostics(editor, diagnostics) {
+                if injector.push(item).is_err() {
+                    break;
+                }
+            }
+        })),
+        |item| {
+            format!(
+                "{:?}:{:?}:{}",
+                item.location.uri, item.location.range, item.diag.message
+            )
+        },
+    )
+}
+
+fn diag_picker(
+    editor: &Editor,
+    diagnostics: impl IntoIterator<Item = (Uri, Vec<(lsp::Diagnostic, DiagnosticProvider)>)>,
+    format: DiagnosticsFormat,
+) -> DiagnosticsPicker {
+    let flat_diag = flatten_diagnostics(editor, diagnostics);
 
     let styles = DiagnosticStyles {
         hint: editor.theme.get("hint"),
@@ -477,14 +554,39 @@ pub fn symbol_picker(cx: &mut Context) {
             .truncate_start(false)
             .with_title("Document Symbols");
 
-            compositor.push(Box::new(overlaid(
-                picker,
-                editor.config().fullscreen_overlay,
-            )))
+            crate::ui::quickfix::show(compositor, editor, picker)
         };
 
         Ok(Callback::EditorCompositor(Box::new(call)))
     });
+}
+
+fn flatten_workspace_symbols(resp: lsp::WorkspaceSymbolResponse) -> Vec<lsp::SymbolInformation> {
+    match resp {
+        lsp::WorkspaceSymbolResponse::Flat(symbols) => symbols,
+        lsp::WorkspaceSymbolResponse::Nested(symbols) => symbols
+            .into_iter()
+            .map(|symbol| {
+                // A location without a range points at the start of the file, since we can't
+                // resolve it (no `resolveSupport`).
+                let location = match symbol.location {
+                    lsp::OneOf::Left(location) => location,
+                    lsp::OneOf::Right(lsp::WorkspaceLocation { uri }) => {
+                        lsp::Location::new(uri, lsp::Range::default())
+                    }
+                };
+                #[allow(deprecated)]
+                lsp::SymbolInformation {
+                    name: symbol.name,
+                    kind: symbol.kind,
+                    tags: symbol.tags,
+                    deprecated: None,
+                    location,
+                    container_name: symbol.container_name,
+                }
+            })
+            .collect(),
+    }
 }
 
 pub fn workspace_symbol_picker(cx: &mut Context) {
@@ -515,10 +617,7 @@ pub fn workspace_symbol_picker(cx: &mut Context) {
                 async move {
                     let symbols = request
                         .await?
-                        .and_then(|resp| match resp {
-                            lsp::WorkspaceSymbolResponse::Flat(symbols) => Some(symbols),
-                            lsp::WorkspaceSymbolResponse::Nested(_) => None,
-                        })
+                        .map(flatten_workspace_symbols)
                         .unwrap_or_default();
 
                     let response: Vec<_> = symbols
@@ -623,26 +722,23 @@ pub fn workspace_symbol_picker(cx: &mut Context) {
     .truncate_start(false)
     .with_title("Workspace Symbols");
 
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+    crate::ui::quickfix::show_from_command(cx, picker);
 }
 
 pub fn diagnostics_picker(cx: &mut Context) {
     let doc = doc!(cx.editor);
     if let Some(uri) = doc.uri() {
         let diagnostics = cx.editor.diagnostics.get(&uri).cloned().unwrap_or_default();
-        let picker = diag_picker(
-            cx.editor,
-            [(uri, diagnostics)],
-            DiagnosticsFormat::HideSourcePath,
+        let picker = live_diagnostics(
+            diag_picker(
+                cx.editor,
+                [(uri.clone(), diagnostics)],
+                DiagnosticsFormat::HideSourcePath,
+            ),
+            Some(uri),
         )
         .with_title("Diagnostics");
-        cx.push_layer(Box::new(overlaid(
-            picker,
-            cx.editor.config().fullscreen_overlay,
-        )));
+        crate::ui::quickfix::show_from_command(cx, picker);
     }
 }
 
@@ -656,30 +752,32 @@ pub fn workspace_diagnostics_picker(cx: &mut Context) {
     // No language server candidates (or a collection is already running): fall back to
     // the diagnostics that have been published so far.
     let diagnostics = cx.editor.diagnostics.clone();
-    let picker = diag_picker(cx.editor, diagnostics, DiagnosticsFormat::ShowSourcePath)
-        .with_title("Workspace Diagnostics");
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+    let picker = live_diagnostics(
+        diag_picker(cx.editor, diagnostics, DiagnosticsFormat::ShowSourcePath),
+        None,
+    )
+    .with_title("Workspace Diagnostics");
+    crate::ui::quickfix::show_from_command(cx, picker);
 }
 
 fn push_workspace_diagnostics_picker(editor: &mut Editor, compositor: &mut Compositor) {
-    let fullscreen = editor.config().fullscreen_overlay;
-    let picker = diag_picker(
-        editor,
-        editor.diagnostics.clone(),
-        DiagnosticsFormat::ShowSourcePath,
+    let picker = live_diagnostics(
+        diag_picker(
+            editor,
+            editor.diagnostics.clone(),
+            DiagnosticsFormat::ShowSourcePath,
+        ),
+        None,
     )
     .with_title("Workspace Diagnostics");
-    compositor.push(Box::new(overlaid(picker, fullscreen)));
+    crate::ui::quickfix::show(compositor, editor, picker);
 }
 
 /// Maximum number of files diagnostics are pulled for in a single workspace
 /// diagnostics collection.
-const MAX_WORKSPACE_FILES: usize = 1000;
+pub(crate) const MAX_WORKSPACE_FILES: usize = 1000;
 /// Files larger than this are skipped when collecting workspace diagnostics.
-const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of language server requests in flight at the same time while
 /// collecting workspace diagnostics.
 const WORKSPACE_DIAGNOSTICS_CONCURRENCY: usize = 32;
@@ -1091,6 +1189,185 @@ impl ui::menu::Item for CodeActionItem {
     }
 }
 
+/// One code lens that can be run: an entry of the menu of [`code_lens`] and of the picker of
+/// [`code_lens_picker`].
+struct CodeLensItem {
+    command: lsp::Command,
+    language_server_id: LanguageServerId,
+    /// Where the lens is, for the picker's preview and for jumping to it. `None` for a buffer
+    /// that is not a file.
+    location: Option<Location>,
+    line: usize,
+}
+
+impl ui::menu::Item for CodeLensItem {
+    type Data = ();
+
+    fn format(&self, _: &Self::Data) -> Row<'_> {
+        self.command.title.as_str().into()
+    }
+}
+
+/// Lists the code lenses of the cursor line and runs the chosen one on the language server.
+///
+/// Lenses the server gave without a command (the title that is shown at the end of the line
+/// comes from the same command) are resolved first.
+pub fn code_lens(cx: &mut Context) {
+    code_lens_inner(cx, false);
+}
+
+/// Like [`code_lens`], for the lenses of the whole file, in a picker.
+pub fn code_lens_picker(cx: &mut Context) {
+    code_lens_inner(cx, true);
+}
+
+fn code_lens_inner(cx: &mut Context, whole_file: bool) {
+    if !crate::handlers::code_lenses::enabled(cx.editor) {
+        cx.editor
+            .set_error("Code lenses are off, set `display-code-lenses` in `[editor.lsp]`");
+        return;
+    }
+
+    let (view, doc) = current_ref!(cx.editor);
+    if !doc.code_lenses_are_current() {
+        cx.editor
+            .set_error("Code lenses are not up to date, try again in a moment");
+        return;
+    }
+    let doc_id = doc.id();
+    let version = doc.version();
+    let cursor_line = doc.cursor_line(view.id);
+    let doc_uri = doc.uri();
+    let text = doc.text().clone();
+
+    // The server is needed to resolve a lens, the encoding to find its place again.
+    let mut lenses = Vec::new();
+    for lens in &doc.code_lenses {
+        let line = text.char_to_line(lens.char_idx.min(text.len_chars()));
+        if !whole_file && line != cursor_line {
+            continue;
+        }
+        let server = cx
+            .editor
+            .language_servers
+            .get_by_id(lens.language_server_id)
+            .cloned();
+        let location = doc_uri
+            .clone()
+            .zip(server.as_ref())
+            .map(|(uri, server)| Location {
+                uri,
+                range: lens.lens.range,
+                offset_encoding: server.offset_encoding(),
+            });
+        lenses.push((
+            lens.lens.clone(),
+            lens.language_server_id,
+            server,
+            location,
+            line,
+        ));
+    }
+    if lenses.is_empty() {
+        cx.editor.set_error(if whole_file {
+            "No code lenses in this file"
+        } else {
+            "No code lenses on this line"
+        });
+        return;
+    }
+
+    cx.jobs.callback(async move {
+        // Resolved side by side (`resolve_lens` limits how many at once), in file order.
+        let resolved = futures_util::future::join_all(lenses.into_iter().map(
+            |(lens, language_server_id, server, location, line)| async move {
+                let lens = match (lens.command.is_some(), server) {
+                    (true, _) => Some(lens),
+                    (false, Some(server)) => {
+                        match crate::handlers::code_lenses::resolve_lens(server, lens).await {
+                            Ok(resolved) => resolved,
+                            Err(err) => {
+                                log::error!("code lens resolve failed: {err}");
+                                None
+                            }
+                        }
+                    }
+                    (false, None) => None,
+                };
+                let command = lens.and_then(|lens| lens.command)?;
+                Some(CodeLensItem {
+                    command,
+                    language_server_id,
+                    location,
+                    line,
+                })
+            },
+        ))
+        .await;
+        let items: Vec<CodeLensItem> = resolved.into_iter().flatten().collect();
+
+        let call = move |editor: &mut Editor, compositor: &mut Compositor| {
+            // The text changed while the server was resolving: the lenses are for other code.
+            if editor.document(doc_id).map(|doc| doc.version()) != Some(version) {
+                return;
+            }
+            if items.is_empty() {
+                editor.set_error(if whole_file {
+                    "No code lenses in this file"
+                } else {
+                    "No code lenses on this line"
+                });
+                return;
+            }
+
+            if whole_file {
+                let columns = [
+                    ui::PickerColumn::new("line", |item: &CodeLensItem, _| {
+                        (item.line + 1).to_string().into()
+                    }),
+                    ui::PickerColumn::new("lens", |item: &CodeLensItem, _| {
+                        item.command.title.as_str().into()
+                    }),
+                ];
+                let picker = Picker::new(columns, 1, items, (), move |cx, item, action| {
+                    if let Some(location) = &item.location {
+                        jump_to_location(cx.editor, location, action);
+                    }
+                    cx.editor
+                        .execute_lsp_command(item.command.clone(), item.language_server_id);
+                })
+                .with_preview(|_editor, item| {
+                    item.location.as_ref().and_then(location_to_file_location)
+                })
+                .truncate_start(false)
+                .with_title("Code Lenses");
+
+                compositor.push(Box::new(overlaid(
+                    picker,
+                    editor.config().fullscreen_overlay,
+                )));
+                return;
+            }
+
+            let mut menu = ui::Menu::new(items, (), move |editor, item, event| {
+                if event != PromptEvent::Validate {
+                    return;
+                }
+                if let Some(item) = item {
+                    editor.execute_lsp_command(item.command.clone(), item.language_server_id);
+                }
+            });
+            menu.move_down();
+
+            let popup = Popup::new("code-lens", menu)
+                .with_scrollbar(false)
+                .auto_close(true);
+            compositor.replace_or_push("code-lens", popup);
+        };
+        Ok(Callback::EditorCompositor(Box::new(call)))
+    });
+}
+
 pub fn code_action(cx: &mut Context) {
     code_action_inner(cx, false);
 }
@@ -1103,6 +1380,7 @@ pub fn code_action_inner(cx: &mut Context, use_picker: bool) {
     let (view, doc) = current!(cx.editor);
 
     let selection_range = doc.selection(view.id).primary();
+    let (doc_id, version) = (doc.id(), doc.version());
 
     let mut futures: FuturesUnordered<_> =
         code_actions_for_range(doc, selection_range, None, CodeActionTriggerKind::INVOKED)
@@ -1123,7 +1401,7 @@ pub fn code_action_inner(cx: &mut Context, use_picker: bool) {
 
                 Ok(actions
                     .into_iter()
-                    .map(|lsp_item| CodeActionItem::lsp(ls_id, lsp_item))
+                    .map(|lsp_item| CodeActionItem::lsp(ls_id, lsp_item, doc_id, version))
                     .collect())
             })
             .collect();
@@ -1143,6 +1421,10 @@ pub fn code_action_inner(cx: &mut Context, use_picker: bool) {
                 Err(err) => log::error!("while gathering code actions: {err}"),
             }
         }
+
+        // Sort the gathered actions into a useful order, highest priority first. See
+        // `lsp_code_action_priority` for how LSP actions are ranked.
+        actions.sort_by_key(|action| std::cmp::Reverse(action.priority));
 
         if use_picker {
             code_action_inner_picker(actions)
@@ -1169,7 +1451,9 @@ fn code_action_inner_menu(actions: Vec<CodeActionItem>) -> Result<Callback, anyh
         });
         picker.move_down();
 
-        let popup = Popup::new("code-action", picker).with_scrollbar(false);
+        let popup = Popup::new("code-action", picker)
+            .with_scrollbar(false)
+            .auto_close(true);
 
         compositor.replace_or_push("code-action", popup);
     };
@@ -1280,11 +1564,7 @@ fn code_action_on_save_step(
     };
 
     let build_request = move |editor: &mut Editor| -> Option<Job> {
-        // The document could have been closed mid-chain
-        if !editor.documents.contains_key(&doc_id) {
-            return None;
-        }
-        let doc = doc!(editor, &doc_id);
+        let doc = editor.documents.get(&doc_id)?;
         let version = doc.version();
         let full_range = helix_core::Range::new(0, doc.text().len_chars());
         let Some((request, ls_id)) = code_actions_for_range(
@@ -1298,15 +1578,42 @@ fn code_action_on_save_step(
             // No server offers this kind for the document: skip to the next.
             return code_action_on_save_step(doc_id, kinds, tail);
         };
+        let language_server = editor.language_servers.get_by_id(ls_id)?.clone();
 
         let future = async move {
-            let actions = request.await?;
-            let resolve = move |editor: &mut Editor| -> Option<Job> {
-                resolve_and_apply_code_actions_of_kind(
-                    editor, doc_id, version, ls_id, kind, kinds, tail, actions,
-                )
+            let actions = request.await?.unwrap_or_default();
+            let mut edits = Vec::new();
+            for action in actions {
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    continue;
+                };
+                if action.disabled.is_some() || !code_action_kind_matches(&action, &kind) {
+                    continue;
+                }
+                // Commands are not run on save, so only actions without an edit need resolving.
+                if let Some(edit) = action.edit.clone() {
+                    edits.push(edit);
+                } else if let Some(resolve) = language_server.resolve_code_action(&action) {
+                    match resolve.await {
+                        Ok(resolved) => edits.extend(resolved.edit),
+                        Err(err) => log::error!("code-actions-on-save: resolve failed: {err}"),
+                    }
+                }
+            }
+
+            let apply = move |editor: &mut Editor| -> Option<Job> {
+                if editor.documents.get(&doc_id)?.version() != version {
+                    log::debug!("code-actions-on-save: document changed, skipping {kind:?}");
+                } else if !edits.is_empty() {
+                    let edit = merge_workspace_edits(edits);
+                    let offset_encoding = language_server.offset_encoding();
+                    if let Err(err) = editor.apply_workspace_edit(offset_encoding, &edit) {
+                        log::error!("code-actions-on-save: failed to apply edit: {err:?}");
+                    }
+                }
+                code_action_on_save_step(doc_id, kinds, tail)
             };
-            Ok(Callback::Followup(Box::new(resolve)))
+            Ok(Callback::Followup(Box::new(apply)))
         };
         Some(Job::with_callback(future).wait_before_exiting())
     };
@@ -1329,96 +1636,47 @@ fn code_action_kind_matches(action: &CodeAction, requested: &CodeActionKind) -> 
     })
 }
 
-/// One matching action, in server order: an edit ready to apply, or a  future
-/// resolving the action's edit off the event loop.
-///
-/// Keeping one ordered list preserves apply order, which matters when a kind yields
-/// several edits.
-type ResolveFuture =
-    std::pin::Pin<Box<dyn Future<Output = Result<lsp::CodeAction, helix_lsp::Error>> + Send>>;
-enum ResolveStep {
-    Ready(lsp::WorkspaceEdit),
-    Resolve(ResolveFuture),
-}
-
-/// Resolve (off the event loop) and apply the actions matching `kind`, then
-/// continue the on-save chain. The resolve is awaited in the returned job.
-#[allow(clippy::too_many_arguments)]
-fn resolve_and_apply_code_actions_of_kind(
-    editor: &mut Editor,
-    doc_id: DocumentId,
-    version: i32,
-    ls_id: LanguageServerId,
-    kind: CodeActionKind,
-    kinds: VecDeque<CodeActionKind>,
-    tail: Option<Job>,
-    actions: Option<Vec<CodeActionOrCommand>>,
-) -> Option<Job> {
-    // Build the matching actions, in order, while holding the language-server
-    // borrow, resolving only those the server left incomplete.
-    let prepared = (|| -> Option<(OffsetEncoding, Vec<ResolveStep>)> {
-        let actions = actions?;
-        if editor.documents.get(&doc_id)?.version() != version {
-            log::debug!("code-actions-on-save: document changed, skipping {kind:?}");
-            return None;
-        }
-        let ls = editor.language_server_by_id(ls_id)?;
-        let steps = actions
-            .iter()
-            .filter_map(|action| match action {
-                CodeActionOrCommand::CodeAction(ca) if ca.disabled.is_none() => Some(ca),
-                _ => None,
-            })
-            .filter(|ca| code_action_kind_matches(ca, &kind))
-            .filter_map(|ca| {
-                // Resolve only when the server left out the edit or command.
-                if ca.edit.is_none() || ca.command.is_none() {
-                    if let Some(future) = ls.resolve_code_action(ca) {
-                        return Some(ResolveStep::Resolve(Box::pin(future)));
+/// Merges the text edits of several workspace edits per document. The edits were all computed
+/// for the same version of the document, so applying them one after another would apply the
+/// later ones at stale positions. Resource operations are not supported.
+fn merge_workspace_edits(edits: Vec<lsp::WorkspaceEdit>) -> lsp::WorkspaceEdit {
+    let mut changes: HashMap<lsp::Url, Vec<lsp::TextEdit>> = HashMap::new();
+    for edit in edits {
+        // `changes` and `documentChanges` are alternative encodings of the same edit, and
+        // `documentChanges` is preferred when present (as in `apply_workspace_edit`).
+        let document_edits = match edit.document_changes {
+            Some(lsp::DocumentChanges::Edits(edits)) => edits,
+            Some(lsp::DocumentChanges::Operations(operations)) => operations
+                .into_iter()
+                .filter_map(|operation| match operation {
+                    lsp::DocumentChangeOperation::Edit(edit) => Some(edit),
+                    lsp::DocumentChangeOperation::Op(op) => {
+                        log::warn!("code-actions-on-save: ignoring resource operation {op:?}");
+                        None
                     }
+                })
+                .collect(),
+            None => {
+                for (uri, text_edits) in edit.changes.into_iter().flatten() {
+                    changes.entry(uri).or_default().extend(text_edits);
                 }
-                ca.edit.clone().map(ResolveStep::Ready)
-            })
-            .collect();
-        Some((ls.offset_encoding(), steps))
-    })();
-    let Some((offset_encoding, steps)) = prepared else {
-        return code_action_on_save_step(doc_id, kinds, tail);
-    };
-
-    let future = async move {
-        let mut edits = Vec::new();
-        for step in steps {
-            match step {
-                ResolveStep::Ready(edit) => edits.push(edit),
-                ResolveStep::Resolve(future) => match future.await {
-                    Ok(resolved) => edits.extend(resolved.edit),
-                    Err(err) => log::error!("code-actions-on-save: resolve failed: {err:?}"),
-                },
+                continue;
             }
-        }
-        let apply = move |editor: &mut Editor| -> Option<Job> {
-            // A plain :w runs this in the live event loop so the document can
-            // change while resolving: re-check the version and skip rather than
-            // applying a stale edit.
-            if editor
-                .documents
-                .get(&doc_id)
-                .is_some_and(|doc| doc.version() == version)
-            {
-                for edit in &edits {
-                    if let Err(err) = editor.apply_workspace_edit(offset_encoding, edit) {
-                        log::error!("code-actions-on-save: failed to apply edit: {err:?}");
-                    }
-                }
-            } else {
-                log::debug!("code-actions-on-save: document changed, skipping {kind:?}");
-            }
-            code_action_on_save_step(doc_id, kinds, tail)
         };
-        Ok(Callback::Followup(Box::new(apply)))
-    };
-    Some(Job::with_callback(future).wait_before_exiting())
+        for document_edit in document_edits {
+            changes
+                .entry(document_edit.text_document.uri)
+                .or_default()
+                .extend(document_edit.edits.into_iter().map(|edit| match edit {
+                    lsp::OneOf::Left(edit) => edit,
+                    lsp::OneOf::Right(edit) => edit.text_edit,
+                }));
+        }
+    }
+    lsp::WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    }
 }
 
 #[derive(Debug)]
@@ -1481,10 +1739,7 @@ fn goto_impl(
             })
             .with_preview(|_editor, location| location_to_file_location(location))
             .with_title(title);
-            compositor.push(Box::new(overlaid(
-                picker,
-                editor.config().fullscreen_overlay,
-            )));
+            crate::ui::quickfix::show(compositor, editor, picker);
         }
     }
 }
@@ -1525,7 +1780,7 @@ where
                                 .map(|location_link| {
                                     lsp::Location::new(
                                         location_link.target_uri,
-                                        location_link.target_range,
+                                        location_link.target_selection_range,
                                     )
                                 })
                                 .flat_map(|location| {
@@ -1694,7 +1949,9 @@ fn hover_impl(cx: &mut Context, hover_action: HoverDisplay) {
 
             match hover_action {
                 HoverDisplay::Popup => {
-                    let popup = Popup::new(Hover::ID, hover).auto_close(true);
+                    let popup = Popup::new(Hover::ID, hover)
+                        .auto_close(true)
+                        .panel_border(true);
                     compositor.replace_or_push(Hover::ID, popup);
                 }
                 HoverDisplay::File => {
@@ -1765,6 +2022,53 @@ pub fn rename_symbol(cx: &mut Context) {
         }
     }
 
+    /// Asks the server to rename the symbol under the cursor to `new_name` and applies its
+    /// edits once they arrive. The server may take a while for a symbol used in many files:
+    /// the editor doesn't wait for it.
+    fn rename_to(
+        cx: &mut compositor::Context,
+        new_name: &str,
+        language_server_id: Option<LanguageServerId>,
+    ) {
+        let (view, doc) = current!(cx.editor);
+
+        let Some(language_server) = doc
+            .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
+            .find(|ls| language_server_id.is_none_or(|id| id == ls.id()))
+        else {
+            cx.editor
+                .set_error("No configured language server supports symbol renaming");
+            return;
+        };
+
+        let offset_encoding = language_server.offset_encoding();
+        let pos = doc.position(view.id, offset_encoding);
+        let Some(future) =
+            language_server.rename_symbol(doc.identifier(), pos, new_name.to_string())
+        else {
+            return;
+        };
+
+        let doc_id = doc.id();
+        let version = doc.version();
+        cx.jobs.callback(async move {
+            let response = future.await;
+            Ok(Callback::Editor(Box::new(
+                move |editor: &mut Editor| match response {
+                    Ok(_) if editor.document(doc_id).map(Document::version) != Some(version) => {
+                        // The edits are for the text the server was asked about.
+                        editor.set_error("The document changed while renaming, rename again");
+                    }
+                    Ok(edits) => {
+                        let _ = editor
+                            .apply_workspace_edit(offset_encoding, &edits.unwrap_or_default());
+                    }
+                    Err(err) => editor.set_error(err.to_string()),
+                },
+            )))
+        });
+    }
+
     fn create_rename_prompt(
         editor: &Editor,
         prefill: String,
@@ -1781,33 +2085,7 @@ pub fn rename_symbol(cx: &mut Context) {
                         if event != PromptEvent::Validate {
                             return;
                         }
-                        let (view, doc) = current!(cx.editor);
-
-                        let Some(language_server) = doc
-                            .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
-                            .find(|ls| language_server_id.is_none_or(|id| id == ls.id()))
-                        else {
-                            cx.editor.set_error(
-                                "No configured language server supports symbol renaming",
-                            );
-                            return;
-                        };
-
-                        let offset_encoding = language_server.offset_encoding();
-                        let pos = doc.position(view.id, offset_encoding);
-                        let future = language_server
-                            .rename_symbol(doc.identifier(), pos, input.to_string())
-                            .unwrap();
-
-                        match block_on(future) {
-                            Ok(edits) => {
-                                let _ = cx.editor.apply_workspace_edit(
-                                    offset_encoding,
-                                    &edits.unwrap_or_default(),
-                                );
-                            }
-                            Err(err) => cx.editor.set_error(err.to_string()),
-                        }
+                        rename_to(cx, input, language_server_id);
                     },
                     helix_view::editor::CmdlineStyle::Popup,
                 )
@@ -1824,33 +2102,7 @@ pub fn rename_symbol(cx: &mut Context) {
                         if event != PromptEvent::Validate {
                             return;
                         }
-                        let (view, doc) = current!(cx.editor);
-
-                        let Some(language_server) = doc
-                            .language_servers_with_feature(LanguageServerFeature::RenameSymbol)
-                            .find(|ls| language_server_id.is_none_or(|id| id == ls.id()))
-                        else {
-                            cx.editor.set_error(
-                                "No configured language server supports symbol renaming",
-                            );
-                            return;
-                        };
-
-                        let offset_encoding = language_server.offset_encoding();
-                        let pos = doc.position(view.id, offset_encoding);
-                        let future = language_server
-                            .rename_symbol(doc.identifier(), pos, input.to_string())
-                            .unwrap();
-
-                        match block_on(future) {
-                            Ok(edits) => {
-                                let _ = cx.editor.apply_workspace_edit(
-                                    offset_encoding,
-                                    &edits.unwrap_or_default(),
-                                );
-                            }
-                            Err(err) => cx.editor.set_error(err.to_string()),
-                        }
+                        rename_to(cx, input, language_server_id);
                     },
                 )
                 .with_line(prefill, editor);
@@ -1925,6 +2177,7 @@ pub fn select_references_to_symbol_under_cursor(cx: &mut Context) {
     let future = language_server
         .text_document_document_highlight(doc.identifier(), pos, None)
         .unwrap();
+    let (doc_id, view_id, version) = (doc.id(), view.id, doc.version());
 
     cx.callback(
         future,
@@ -1933,7 +2186,14 @@ pub fn select_references_to_symbol_under_cursor(cx: &mut Context) {
                 Some(highlights) if !highlights.is_empty() => highlights,
                 _ => return,
             };
-            let (view, doc) = current!(editor);
+            // Only apply the response to the document and view it was requested for.
+            if !editor.tree.contains(view_id)
+                || view!(editor, view_id).doc != doc_id
+                || doc!(editor, &doc_id).version() != version
+            {
+                return;
+            }
+            let (view, doc) = (view!(editor, view_id), doc_mut!(editor, &doc_id));
             let text = doc.text();
             let pos = doc.selection(view.id).primary().cursor(text.slice(..));
 
@@ -1949,7 +2209,10 @@ pub fn select_references_to_symbol_under_cursor(cx: &mut Context) {
                     }
                     range
                 })
-                .collect();
+                .collect::<helix_core::SmallVec<_>>();
+            if ranges.is_empty() {
+                return;
+            }
             let selection = Selection::new(ranges, primary_index);
             doc.set_selection(view.id, selection);
         },
@@ -1972,12 +2235,77 @@ pub fn compute_inlay_hints_for_all_views(editor: &mut Editor, jobs: &mut crate::
     }
 }
 
+/// The version of a document each view last asked its inlay hints again for, after an answer
+/// came for an older version, see [`retry_stale_inlay_hints`].
+static INLAY_HINT_RETRIES: std::sync::Mutex<
+    Option<HashMap<(helix_view::ViewId, DocumentId), i32>>,
+> = std::sync::Mutex::new(None);
+
+/// Whether hints dropped as stale should be asked again for `version`: once per version of a
+/// document in a view, so that the answers to several requests made before an edit (or an
+/// answer to the retry itself) don't each send a request for the same text.
+fn first_retry_for_version(
+    retries: &mut HashMap<(helix_view::ViewId, DocumentId), i32>,
+    view_id: helix_view::ViewId,
+    doc_id: DocumentId,
+    version: i32,
+) -> bool {
+    retries.insert((view_id, doc_id), version) != Some(version)
+}
+
+/// Asks the inlay hints of `doc_id` in `view_id` again after an answer was dropped because the
+/// document had changed in the meantime. Only while the view still shows the document, and
+/// once per version (see [`first_retry_for_version`]).
+fn retry_stale_inlay_hints(
+    editor: &Editor,
+    view_id: helix_view::ViewId,
+    doc_id: DocumentId,
+    version: i32,
+) {
+    let Some(view) = editor
+        .tree
+        .try_get(view_id)
+        .filter(|view| view.doc == doc_id)
+    else {
+        return;
+    };
+    let Some(doc) = editor.documents.get(&doc_id) else {
+        return;
+    };
+    {
+        let mut retries = INLAY_HINT_RETRIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retries = retries.get_or_insert_with(HashMap::new);
+        // forget the views and documents that are gone
+        retries.retain(|(view, doc), _| {
+            editor.tree.contains(*view) && editor.documents.contains_key(doc)
+        });
+        if !first_retry_for_version(retries, view_id, doc_id, version) {
+            return;
+        }
+    }
+    let Some(request) = compute_inlay_hints_for_view(view, doc) else {
+        return;
+    };
+    tokio::spawn(async move {
+        match request.await {
+            Ok(callback) => crate::job::dispatch_callback(callback).await,
+            Err(err) => log::error!("Inlay hints: {err}"),
+        }
+    });
+}
+
 fn compute_inlay_hints_for_view(
     view: &View,
     doc: &Document,
 ) -> Option<std::pin::Pin<Box<impl Future<Output = Result<crate::job::Callback, anyhow::Error>>>>> {
     let view_id = view.id;
     let doc_id = view.doc;
+    // a completion previewed: the range may not be in the servers' text
+    if doc.has_unsent_changes() {
+        return None;
+    }
 
     let language_server = doc
         .language_servers_with_feature(LanguageServerFeature::InlayHints)
@@ -2024,6 +2352,7 @@ fn compute_inlay_hints_for_view(
     );
 
     let offset_encoding = language_server.offset_encoding();
+    let version = doc.version();
 
     let callback = super::make_job_callback(
         language_server.text_document_range_inlay_hints(doc.identifier(), range, None)?,
@@ -2038,6 +2367,14 @@ fn compute_inlay_hints_for_view(
                 Some(doc) => doc,
                 None => return,
             };
+            // Edited since: the positions are for the old text. Waiting for the next idle
+            // timeout is not enough, it only comes after input and the edit may not have come
+            // from input (a formatter, a workspace edit, a reload): ask again for the new text.
+            if doc.version() != version {
+                let current = doc.version();
+                retry_stale_inlay_hints(editor, view_id, doc_id, current);
+                return;
+            }
 
             // If we have neither hints nor an LSP, empty the inlay hints since they're now oudated
             let mut hints = match response {
@@ -2143,4 +2480,79 @@ fn compute_inlay_hints_for_view(
     );
 
     Some(callback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_inlay_hints_are_asked_again_once_per_version() {
+        let view = helix_view::ViewId::default();
+        let doc = DocumentId::default();
+        let mut retries = HashMap::new();
+        // the answer for version 1 came after an edit to version 2: ask again
+        assert!(first_retry_for_version(&mut retries, view, doc, 2));
+        // another answer for an older version (or the retry's own, stale again before the
+        // edit was seen) does not ask a second time for the same text
+        assert!(!first_retry_for_version(&mut retries, view, doc, 2));
+        // the document changed once more: one more request, for the new text
+        assert!(first_retry_for_version(&mut retries, view, doc, 3));
+        assert!(!first_retry_for_version(&mut retries, view, doc, 3));
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use helix_lsp::{util::generate_transaction_from_edits, OffsetEncoding};
+
+    #[test]
+    fn merged_workspace_edits_apply_together() {
+        let uri: lsp::Url = "file:///test.rs".parse().unwrap();
+        let edit = |start, end, text: &str| lsp::TextEdit {
+            range: lsp::Range::new(lsp::Position::new(0, start), lsp::Position::new(0, end)),
+            new_text: text.to_string(),
+        };
+        let edits = vec![
+            lsp::WorkspaceEdit {
+                changes: Some(HashMap::from([(uri.clone(), vec![edit(0, 3, "alpha")])])),
+                ..Default::default()
+            },
+            lsp::WorkspaceEdit {
+                document_changes: Some(lsp::DocumentChanges::Edits(vec![lsp::TextDocumentEdit {
+                    text_document: lsp::OptionalVersionedTextDocumentIdentifier {
+                        uri: uri.clone(),
+                        version: None,
+                    },
+                    edits: vec![lsp::OneOf::Left(edit(8, 13, "gamma"))],
+                }])),
+                ..Default::default()
+            },
+        ];
+
+        let merged = merge_workspace_edits(edits);
+        let text_edits = merged.changes.unwrap().remove(&uri).unwrap();
+        let mut text = helix_core::Rope::from("one two three");
+        let transaction = generate_transaction_from_edits(&text, text_edits, OffsetEncoding::Utf8);
+        assert!(transaction.apply(&mut text));
+        assert_eq!(text, "alpha two gamma");
+    }
+
+    #[test]
+    fn nested_workspace_symbols_are_kept() {
+        // A single range-less location makes the whole response deserialize as `Nested`.
+        let resp: lsp::WorkspaceSymbolResponse = serde_json::from_str(
+            r#"[
+                {"name": "a", "kind": 12, "location": {"uri": "file:///a"}},
+                {"name": "b", "kind": 12, "location": {"uri": "file:///b",
+                    "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}}}
+            ]"#,
+        )
+        .unwrap();
+        assert!(matches!(resp, lsp::WorkspaceSymbolResponse::Nested(_)));
+        let symbols = flatten_workspace_symbols(resp);
+        assert_eq!(symbols[0].location.range, lsp::Range::default());
+        assert_eq!(symbols[1].location.range.start, lsp::Position::new(1, 2));
+    }
 }

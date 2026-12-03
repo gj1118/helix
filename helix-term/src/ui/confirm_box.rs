@@ -10,12 +10,10 @@ use helix_view::{
     graphics::Rect,
     input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind},
 };
-use tui::{
-    buffer::Buffer as Surface,
-    widgets::{Block, BorderType, Widget},
-};
+use tui::buffer::Buffer as Surface;
 
 use crate::compositor::{Component, Compositor, Context, Event, EventResult};
+use crate::ui::gradient_border::PanelBorder;
 
 type OnConfirm = Box<dyn FnOnce(&mut Compositor, &mut Context)>;
 
@@ -32,6 +30,8 @@ pub struct ConfirmBox {
     // Button hit areas of the last render, for the mouse.
     confirm_button: Rect,
     cancel_button: Rect,
+    /// Follows `[editor.gradient-borders]`, otherwise the common border color.
+    border: PanelBorder,
 }
 
 impl ConfirmBox {
@@ -51,6 +51,7 @@ impl ConfirmBox {
             on_confirm: Some(Box::new(on_confirm)),
             confirm_button: Rect::default(),
             cancel_button: Rect::default(),
+            border: PanelBorder::default(),
         }
     }
 
@@ -134,9 +135,19 @@ fn contains(rect: Rect, column: u16, row: u16) -> bool {
 }
 
 impl Component for ConfirmBox {
-    fn handle_event(&mut self, event: &Event, _cx: &mut Context) -> EventResult {
+    fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
         match event {
-            Event::Key(key) => self.on_key(*key),
+            // (the user's `[keys.confirm]`: a key bound to an action is that action's key)
+            Event::Key(key) => {
+                match super::component_key(
+                    cx.editor,
+                    helix_view::component_keys::Component::Confirm,
+                    *key,
+                ) {
+                    Some(key) => self.on_key(key),
+                    None => EventResult::Consumed(None),
+                }
+            }
             Event::Mouse(mouse) => {
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                     if contains(self.confirm_button, mouse.column, mouse.row) {
@@ -156,7 +167,7 @@ impl Component for ConfirmBox {
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
         let theme = &cx.editor.theme;
         let background = theme.get("ui.popup");
-        let border_style = theme.get("ui.popup.border");
+        let border_style = crate::ui::border_style(theme);
         let text_style = theme.get("ui.text");
         let selected_style = theme.get("ui.menu.selected");
 
@@ -176,9 +187,10 @@ impl Component for ConfirmBox {
             .unwrap_or(0);
 
         // border (1) + padding (1) on each side.
-        let width = ((inner_width + 4) as u16).min(area.width);
+        // (clamped before the casts: a size past u16::MAX must not wrap around)
+        let width = (inner_width + 4).min(area.width as usize) as u16;
         // border, message, blank line, buttons, border.
-        let height = ((lines.len() + 4) as u16).min(area.height);
+        let height = (lines.len() + 4).min(area.height as usize) as u16;
         let rect = Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 3,
@@ -186,17 +198,27 @@ impl Component for ConfirmBox {
             height,
         );
 
-        surface.clear_with(rect, background);
-        let block = Block::bordered()
-            .border_type(BorderType::new(cx.editor.config().rounded_corners))
-            .border_style(border_style)
-            .style(background)
-            .title(self.title.as_str());
-        let inner = block.inner(rect);
-        block.render(rect, surface);
+        // Only inside the border (see `clear_bordered`).
+        crate::ui::clear_bordered(
+            surface,
+            rect,
+            background,
+            !crate::ui::border_cells_take_background(&cx.editor.config()),
+        );
+        self.border.render(rect, surface, cx.editor);
+        let inner = rect.inner(helix_view::graphics::Margin::all(1));
         if inner.width < 3 || inner.height == 0 {
             return;
         }
+        // The title sits in the top border, where the border drew its line.
+        let title_width = inner.width.saturating_sub(2) as usize;
+        surface.set_stringn(
+            inner.x + 1,
+            rect.y,
+            self.title.as_str(),
+            title_width,
+            border_style,
+        );
 
         let text_x = inner.x + 1;
         let text_width = inner.width.saturating_sub(2) as usize;

@@ -1,10 +1,10 @@
 use crate::{registry::DebugAdapterId, Error, Result};
 use anyhow::Context;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
-use std::{collections::HashMap, fmt::Debug};
+use std::sync::{Arc, OnceLock};
+use std::{collections::HashMap, fmt, fmt::Debug};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{
@@ -49,10 +49,35 @@ pub enum Payload {
     Request(Request),
 }
 
+/// The id of a session in the transport's log lines. The registry gives the client its id
+/// only after the adapter was started and initialized (see `Client::set_id`), so the client
+/// fills it in later; until then the lines say `new`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionId(Arc<OnceLock<DebugAdapterId>>);
+
+impl SessionId {
+    /// Sets the id. A session's id never changes: later calls are ignored.
+    pub fn set(&self, id: DebugAdapterId) {
+        let _ = self.0.set(id);
+    }
+
+    pub fn get(&self) -> Option<DebugAdapterId> {
+        self.0.get().copied()
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.get() {
+            Some(id) => fmt::Display::fmt(&id, f),
+            None => f.write_str("new"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Transport {
-    #[allow(unused)]
-    id: DebugAdapterId,
+    id: SessionId,
     pending_requests: Mutex<HashMap<u64, Sender<Result<Response>>>>,
 }
 
@@ -61,7 +86,7 @@ impl Transport {
         server_stdout: Box<dyn AsyncBufRead + Unpin + Send>,
         server_stdin: Box<dyn AsyncWrite + Unpin + Send>,
         server_stderr: Option<Box<dyn AsyncBufRead + Unpin + Send>>,
-        id: DebugAdapterId,
+        id: SessionId,
     ) -> (UnboundedReceiver<Payload>, UnboundedSender<Payload>) {
         let (client_tx, rx) = unbounded_channel();
         let (tx, client_rx) = unbounded_channel();
@@ -73,7 +98,7 @@ impl Transport {
 
         let transport = Arc::new(transport);
 
-        tokio::spawn(Self::recv(id, transport.clone(), server_stdout, client_tx));
+        tokio::spawn(Self::recv(transport.clone(), server_stdout, client_tx));
         tokio::spawn(Self::send(transport, server_stdin, client_rx));
         if let Some(stderr) = server_stderr {
             tokio::spawn(Self::err(stderr));
@@ -83,7 +108,7 @@ impl Transport {
     }
 
     async fn recv_server_message(
-        id: DebugAdapterId,
+        id: &SessionId,
         reader: &mut Box<dyn AsyncBufRead + Unpin + Send>,
         buffer: &mut String,
         content: &mut Vec<u8>,
@@ -196,7 +221,12 @@ impl Transport {
                 self.id, res.message, res.body, res.request_seq, res.command
             );
 
-            Err(Error::Other(anyhow::format_err!("{:?}", res.body)))
+            // Adapters put the reason in `message`; the body may carry more detail.
+            Err(Error::Other(match (&res.message, &res.body) {
+                (Some(message), _) => anyhow::format_err!("{message}"),
+                (None, Some(body)) => anyhow::format_err!("{body:?}"),
+                (None, None) => anyhow::format_err!("DAP request failed"),
+            }))
         }
     }
 
@@ -218,10 +248,9 @@ impl Transport {
                             request_seq
                         ),
                     }
-                    None => {
-                        warn!("Response to nonexistent request #{}", res.request_seq);
-                        client_tx.send(Payload::Response(res)).expect("Failed to send");
-                    }
+                    // Nobody waits for it: an adapter bug, or an answer to a request that
+                    // was never made. Dropped, the client has no use for it.
+                    None => warn!("Response to nonexistent request #{}", res.request_seq),
                 }
 
                 Ok(())
@@ -232,19 +261,16 @@ impl Transport {
                 ..
             }) => {
                 info!("[{}] <- DAP request {} #{}", self.id, command, seq);
-                client_tx.send(msg).expect("Failed to send");
-                Ok(())
+                client_tx.send(msg).map_err(|_| Error::StreamClosed)
             }
             Payload::Event(ref event) => {
                 info!("[{}] <- DAP event {:?}", self.id, event);
-                client_tx.send(msg).expect("Failed to send");
-                Ok(())
+                client_tx.send(msg).map_err(|_| Error::StreamClosed)
             }
         }
     }
 
     async fn recv(
-        id: DebugAdapterId,
         transport: Arc<Self>,
         mut server_stdout: Box<dyn AsyncBufRead + Unpin + Send>,
         client_tx: UnboundedSender<Payload>,
@@ -253,7 +279,7 @@ impl Transport {
         let mut content_buffer = Vec::new();
         loop {
             match Self::recv_server_message(
-                id,
+                &transport.id,
                 &mut server_stdout,
                 &mut recv_buffer,
                 &mut content_buffer,
@@ -263,7 +289,7 @@ impl Transport {
                 Ok(msg) => match transport.process_server_message(&client_tx, msg).await {
                     Ok(_) => (),
                     Err(err) => {
-                        error!(" [{id}] err: <- {err:?}");
+                        error!(" [{}] err: <- {err:?}", transport.id);
                         break;
                     }
                 },
@@ -271,17 +297,18 @@ impl Transport {
                     if !matches!(err, Error::StreamClosed) {
                         error!("Exiting after unexpected error: {err:?}");
                     }
-
-                    // Close any outstanding requests.
-                    for (id, tx) in transport.pending_requests.lock().await.drain() {
-                        match tx.send(Err(Error::StreamClosed)).await {
-                            Ok(_) => (),
-                            Err(_) => {
-                                error!("Could not close request on a closed channel (id={id})");
-                            }
-                        }
-                    }
                     break;
+                }
+            }
+        }
+
+        // Close any outstanding requests: nothing answers them anymore.
+        for (id, tx) in transport.pending_requests.lock().await.drain() {
+            match tx.send(Err(Error::StreamClosed)).await {
+                Ok(_) => (),
+                // Nobody waits for the answer anymore.
+                Err(_) => {
+                    debug!("Could not close request on a closed channel (id={id})");
                 }
             }
         }
@@ -315,6 +342,8 @@ impl Transport {
         loop {
             match Self::recv_server_error(&mut server_stderr, &mut recv_buffer).await {
                 Ok(_) => {}
+                // The adapter exited (or closed its stderr): the normal end.
+                Err(Error::StreamClosed) => break,
                 Err(err) => {
                     error!("err: <- {:?}", err);
                     break;

@@ -32,6 +32,8 @@ helix-dap = { path = "../helix-dap" }
 helix-vcs = { path = "../helix-vcs", features = ["git"] }
 
 bitflags.workspace = true
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 foldhash.workspace = true
 anyhow = "1"
 termina = { workspace = true, optional = true }
@@ -47,6 +49,7 @@ futures-util = { version = "0.3", features = ["std", "async-await"], default-fea
 slotmap.workspace = true
 
 chardetng = "1.0"
+same-file = "1.0.1"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -57,6 +60,7 @@ regex.workspace = true
 
 parking_lot.workspace = true
 ignore = "0.4"
+nucleo.workspace = true
 thiserror.workspace = true
 
 kstring = "2.0"

@@ -1,11 +1,93 @@
+use helix_core::unicode::{segmentation::UnicodeSegmentation, width::UnicodeWidthStr};
 use helix_view::{
     editor::{GradientBorderConfig, GradientDirection},
     graphics::{Color, Rect, Style},
     theme::{Modifier, Theme},
+    Editor,
 };
-use tui::buffer::Buffer as Surface;
+use tui::{
+    buffer::Buffer as Surface,
+    widgets::{Block, Widget},
+};
 
 type Rgb = (u8, u8, u8);
+
+/// A one-cell border around a popup panel (e.g. the completion menu and its
+/// documentation). It is always drawn, and follows `[editor.gradient-borders]`
+/// whenever that is enabled; otherwise it is a plain box honoring
+/// `rounded-corners`.
+#[derive(Default)]
+pub struct PanelBorder {
+    gradient: Option<(GradientBorderConfig, GradientBorder)>,
+}
+
+impl PanelBorder {
+    pub fn render(&mut self, area: Rect, surface: &mut Surface, editor: &Editor) {
+        if area.width < 2 || area.height < 2 {
+            return;
+        }
+        let config = editor.config();
+        if config.borders_hidden() {
+            self.gradient = None;
+            return;
+        }
+        if config.gradient_borders.enable {
+            self.gradient(&config.gradient_borders, &editor.theme)
+                .render(area, surface, &editor.theme, config.border_rounded());
+        } else {
+            self.gradient = None;
+            Widget::render(Self::block(&config, &editor.theme), area, surface);
+        }
+    }
+
+    /// `render`, with `title` in the top border (in `ui.popup.title` when the theme sets
+    /// it). A hidden border keeps its title.
+    pub fn render_titled(
+        &mut self,
+        area: Rect,
+        title: &str,
+        surface: &mut Surface,
+        editor: &Editor,
+    ) {
+        if area.width < 2 || area.height < 2 {
+            return;
+        }
+        let config = editor.config();
+        let theme = &editor.theme;
+        if config.gradient_borders.enable && !config.borders_hidden() {
+            self.gradient(&config.gradient_borders, theme)
+                .render_with_title(area, surface, theme, Some(title), config.border_rounded());
+        } else {
+            self.gradient = None;
+            let block = Self::block(&config, theme);
+            let block = match theme.try_get("ui.popup.title") {
+                Some(style) => block.title(tui::text::Span::styled(title, style)),
+                None => block.title(title),
+            };
+            Widget::render(block, area, surface);
+        }
+    }
+
+    /// The gradient border for `config`, made again when the configuration changed (a
+    /// `:config-reload`): it is kept for its animation.
+    fn gradient(&mut self, config: &GradientBorderConfig, theme: &Theme) -> &mut GradientBorder {
+        if self
+            .gradient
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != config)
+        {
+            self.gradient = Some((config.clone(), GradientBorder::from_theme(theme, config)));
+        }
+        &mut self.gradient.as_mut().unwrap().1
+    }
+
+    /// The border when gradient borders are off.
+    fn block<'a>(config: &helix_view::editor::Config, theme: &Theme) -> Block<'a> {
+        Block::bordered()
+            .border_type(crate::ui::border_type(config))
+            .border_style(crate::ui::border_style(theme))
+    }
+}
 
 /// A utility for rendering gradient borders around UI components
 pub struct GradientBorder {
@@ -41,17 +123,12 @@ impl GradientBorder {
         self.config.animation_speed = 0;
     }
 
-    /// Parse hex color string to RGB
+    /// The RGB of a `"#rrggbb"` (or `"#rgb"`) color.
     fn parse_hex_color(hex: &str) -> Option<Rgb> {
-        if hex.len() != 7 || !hex.starts_with('#') {
-            return None;
+        match helix_view::graphics::Color::from_hex(hex) {
+            Ok(helix_view::graphics::Color::Rgb(r, g, b)) => Some((r, g, b)),
+            _ => None,
         }
-
-        let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
-        let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
-        let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
-
-        Some((r, g, b))
     }
 
     /// Compute cached RGB values from config (with sensible fallbacks)
@@ -99,16 +176,18 @@ impl GradientBorder {
 
         let ratio = match self.config.direction {
             GradientDirection::Horizontal => {
-                let base_ratio = (x - area.x) as f32 / area.width.max(1) as f32;
+                let base_ratio = x.saturating_sub(area.x) as f32 / area.width.max(1) as f32;
                 (base_ratio + animation_offset) % 1.0
             }
             GradientDirection::Vertical => {
-                let base_ratio = (y - area.y) as f32 / area.height.max(1) as f32;
+                let base_ratio = y.saturating_sub(area.y) as f32 / area.height.max(1) as f32;
                 (base_ratio + animation_offset) % 1.0
             }
             GradientDirection::Diagonal => {
-                let base_ratio =
-                    ((x - area.x) + (y - area.y)) as f32 / (area.width + area.height).max(1) as f32;
+                // In u32: the sums can overflow u16 on huge areas.
+                let base_ratio = (x.saturating_sub(area.x) as u32 + y.saturating_sub(area.y) as u32)
+                    as f32
+                    / (area.width as u32 + area.height as u32).max(1) as f32;
                 (base_ratio + animation_offset) % 1.0
             }
             GradientDirection::Radial => {
@@ -131,29 +210,51 @@ impl GradientBorder {
         Self::interpolate_color(start_color, end_color, ratio)
     }
 
-    /// Get the appropriate border characters based on thickness and rounded corners setting
-    fn get_border_chars(thickness: u8, rounded: bool) -> Vec<&'static str> {
+    /// Whether a border of this thickness and corners is drawn along the outer edge of its
+    /// cells (`▏ ▔ ▕ ▁`): thin and square, the plain border.
+    pub fn hugs_the_edge(thickness: u8, rounded: bool) -> bool {
+        !rounded && thickness <= 1
+    }
+
+    /// The border glyphs for a thickness and corner setting:
+    /// `[top, bottom, left, right, top-left, top-right, bottom-left, bottom-right]`.
+    ///
+    /// Thicker borders keep the background behind the popup in their cells (see
+    /// `ui::border_cells_take_background`), so a glyph that only fills half of its cell
+    /// fills the inner half: the top edge its lower half, the bottom edge its upper half.
+    /// Otherwise the background behind the popup would show between the line and the popup.
+    fn get_border_chars(thickness: u8, rounded: bool) -> [&'static str; 8] {
         match (thickness, rounded) {
             // Thickness 1 - thin borders
-            (1, false) => vec!["─", "│", "┌", "┐", "└", "┘"], // thin square
-            (1, true) => vec!["─", "│", "╭", "╮", "╰", "╯"],  // thin rounded
+            (1, true) => ["─", "─", "│", "│", "╭", "╮", "╰", "╯"], // thin rounded
 
-            // Thickness 2 - thick borders
-            (2, false) => vec!["━", "┃", "┏", "┓", "┗", "┛"], // thick square
-            (2, true) => vec!["━", "┃", "┏", "┓", "┗", "┛"],  // thick (no rounded equivalent)
+            // Thickness 2 - thick borders (no rounded equivalent)
+            (2, _) => ["━", "━", "┃", "┃", "┏", "┓", "┗", "┛"],
 
-            // Thickness 3 - double borders
-            (3, false) => vec!["═", "║", "╔", "╗", "╚", "╝"], // double square
-            (3, true) => vec!["═", "║", "╔", "╗", "╚", "╝"],  // double (no rounded equivalent)
+            // Thickness 3 - double borders (no rounded equivalent)
+            (3, _) => ["═", "═", "║", "║", "╔", "╗", "╚", "╝"],
 
-            // Thickness 4 - block characters
-            (4, _) => vec!["▄", "█", "█", "█", "█", "█"], // block (rounded doesn't apply)
+            // Thickness 4 - half blocks on the inner half, full blocks at the sides
+            (4, _) => ["▄", "▀", "█", "█", "█", "█", "█", "█"],
 
-            // Thickness 5 - full block characters
-            (5, _) => vec!["▀", "█", "█", "█", "█", "█"], // full block (rounded doesn't apply)
+            // Thickness 5 - full blocks all around
+            (5, _) => ["█"; 8],
 
-            // Fallback to thin
-            _ => vec!["─", "│", "┌", "┐", "└", "┘"],
+            // Thin square, and the fallback
+            _ => ["─", "─", "│", "│", "┌", "┐", "└", "┘"],
+        }
+    }
+
+    /// The area inside a gradient border drawn around `area`.
+    ///
+    /// The border is always one cell wide: `thickness` only selects the glyphs
+    /// (thin, thick, double, block), so content is inset by exactly one cell.
+    pub fn inner_area(area: Rect) -> Rect {
+        Rect {
+            x: area.x.saturating_add(1),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(2),
         }
     }
 
@@ -163,15 +264,36 @@ impl GradientBorder {
             return;
         }
 
-        let border_chars = Self::get_border_chars(self.config.thickness, rounded);
-        let [horizontal, vertical, top_left, top_right, bottom_left, bottom_right] = [
-            border_chars[0],
-            border_chars[1],
-            border_chars[2],
-            border_chars[3],
-            border_chars[4],
-            border_chars[5],
-        ];
+        // (top, bottom, left, right, top-left, top-right, bottom-left, bottom-right)
+        let (top, bottom, left, right, top_left, top_right, bottom_left, bottom_right) =
+            if Self::hugs_the_edge(self.config.thickness, rounded) {
+                // Along the outer edge of the cells, as plain borders (see
+                // `ui::border_cells_take_background`).
+                let e = tui::symbols::line::EDGE;
+                (
+                    e.horizontal,
+                    e.bottom,
+                    e.vertical,
+                    e.right,
+                    e.top_left,
+                    e.top_right,
+                    e.bottom_left,
+                    e.bottom_right,
+                )
+            } else {
+                let [top, bottom, left, right, top_left, top_right, bottom_left, bottom_right] =
+                    Self::get_border_chars(self.config.thickness, rounded);
+                (
+                    top,
+                    bottom,
+                    left,
+                    right,
+                    top_left,
+                    top_right,
+                    bottom_left,
+                    bottom_right,
+                )
+            };
 
         // Render top border
         for x in area.left()..area.right() {
@@ -182,7 +304,7 @@ impl GradientBorder {
             } else if x == area.right() - 1 {
                 top_right
             } else {
-                horizontal
+                top
             };
 
             if let Some(cell) = surface.get_mut(x, area.top()) {
@@ -200,7 +322,7 @@ impl GradientBorder {
             } else if x == area.right() - 1 {
                 bottom_right
             } else {
-                horizontal
+                bottom
             };
 
             if let Some(cell) = surface.get_mut(x, bottom_y) {
@@ -214,7 +336,7 @@ impl GradientBorder {
             let color = self.get_gradient_color(area.left(), y, area);
             let style = Style::default().fg(color);
             if let Some(cell) = surface.get_mut(area.left(), y) {
-                cell.set_symbol(vertical).set_style(style);
+                cell.set_symbol(left).set_style(style);
             }
 
             // Right border
@@ -222,7 +344,7 @@ impl GradientBorder {
             let color = self.get_gradient_color(right_x, y, area);
             let style = Style::default().fg(color);
             if let Some(cell) = surface.get_mut(right_x, y) {
-                cell.set_symbol(vertical).set_style(style);
+                cell.set_symbol(right).set_style(style);
             }
         }
 
@@ -245,30 +367,63 @@ impl GradientBorder {
 
         // If there's a title, render it in the top border with padding
         if let Some(title) = title {
-            if !title.is_empty() && area.width > title.len() as u16 + 6 {
+            // Between the corner and one cell of border on either side; a title that is
+            // too long is cut with an ellipsis.
+            let room = area.width.saturating_sub(4) as usize;
+            if !title.is_empty() && room >= 3 && area.height >= 2 {
                 // Format title with spaces for padding: " Title "
-                let padded_title = format!(" {} ", title);
+                let padded_title = format!(" {} ", fit_to_width(title, room - 2));
 
-                // Position title near the left side (after corner + some space)
-                let title_start = area.x + 2;
-
-                // Render each character of the padded title
-                for (i, ch) in padded_title.chars().enumerate() {
-                    let x = title_start + i as u16;
-                    if x < area.right() - 1 {
-                        let title_color = self.get_gradient_color(x, area.y, area);
-                        let title_style = Style::default()
-                            .fg(title_color)
-                            .add_modifier(Modifier::BOLD);
-
-                        if let Some(cell) = surface.get_mut(x, area.top()) {
-                            // Reset the cell first to clear any previous content
-                            cell.reset();
-                            // Use a string slice to properly set the character
-                            let ch_str: String = ch.to_string();
-                            cell.set_symbol(&ch_str).set_style(title_style);
+                // Position title near the left side (after corner + some space), one
+                // entry per grapheme with the column it starts at and its width.
+                let mut x = area.x + 2;
+                let columns: Vec<(u16, &str, usize)> = padded_title
+                    .graphemes(true)
+                    .filter_map(|grapheme| {
+                        let width = grapheme.width();
+                        if width == 0 {
+                            return None;
                         }
+                        let column = (x, grapheme, width);
+                        x = x.saturating_add(width as u16);
+                        Some(column)
+                    })
+                    .collect();
+
+                // `ui.popup.title` decides when the theme sets it. Otherwise the title takes
+                // the gradient's colors, as long as they stand out from the background they
+                // are drawn on: gradient colors chosen for a dark theme can be all but
+                // invisible on a light one, and then the title is drawn as text. The
+                // background is the one already in the cells (whatever the popup or theme
+                // painted there), or the theme's when the terminal's default shows through.
+                let explicit = theme.try_get("ui.popup.title");
+                let theme_background = theme.get("ui.background").bg;
+                let background_at = |x: u16| match surface.get(x, area.top()).map(|cell| cell.bg) {
+                    Some(Color::Reset) | None => theme_background,
+                    Some(bg) => Some(bg),
+                };
+                let gradient_readable = explicit.is_some()
+                    || columns.iter().all(|&(x, _, _)| {
+                        readable_on(self.get_gradient_color(x, area.y, area), background_at(x))
+                    });
+                let text = theme.get("ui.text");
+
+                for (x, grapheme, width) in columns {
+                    let title_style = match explicit {
+                        Some(style) => style,
+                        None if gradient_readable => {
+                            Style::default().fg(self.get_gradient_color(x, area.y, area))
+                        }
+                        None => match text.fg {
+                            Some(fg) => Style::default().fg(fg),
+                            None => Style::default(),
+                        },
                     }
+                    .add_modifier(Modifier::BOLD);
+
+                    // Over the border glyph, keeping the popup's background (a wide
+                    // grapheme also blanks the cell it covers).
+                    surface.set_stringn(x, area.top(), grapheme, width, title_style);
                 }
             }
         }
@@ -290,9 +445,124 @@ impl GradientBorder {
     }
 }
 
+/// `text` cut to at most `max_width` columns, ending in `…` when something was cut.
+fn fit_to_width(text: &str, max_width: usize) -> std::borrow::Cow<'_, str> {
+    if text.width() <= max_width {
+        return text.into();
+    }
+    let mut fitted = String::new();
+    let mut width = 0;
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = grapheme.width();
+        // keep a column for the ellipsis
+        if width + grapheme_width + 1 > max_width {
+            break;
+        }
+        fitted.push_str(grapheme);
+        width += grapheme_width;
+    }
+    if max_width > 0 {
+        fitted.push('…');
+    }
+    fitted.into()
+}
+
+/// The WCAG relative luminance of an RGB color; `None` for named and indexed colors, whose
+/// actual RGB value depends on the terminal.
+fn relative_luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    let channel = |c: u8| {
+        let c = c as f64 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
+}
+
+/// Whether text in `fg` can be read on `bg`: a contrast ratio of at least 3:1 (WCAG, for
+/// bold text). When either color isn't known as RGB, it is assumed to be readable.
+fn readable_on(fg: Color, bg: Option<Color>) -> bool {
+    match (relative_luminance(fg), bg.and_then(relative_luminance)) {
+        (Some(fg), Some(bg)) => {
+            let (light, dark) = if fg > bg { (fg, bg) } else { (bg, fg) };
+            (light + 0.05) / (dark + 0.05) >= 3.0
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title cells' (fg, bg) after rendering `title` with a pale pink gradient over
+    /// a surface filled with `bg`, in a theme whose text is dark.
+    fn rendered_title(bg: Color, theme_toml: &str) -> Vec<(Color, Color)> {
+        let theme = Theme::from(toml::from_str::<toml::Value>(theme_toml).unwrap());
+        let config = GradientBorderConfig {
+            enable: true,
+            start_color: "#f5c2e7".into(),
+            middle_color: "#f5c2e7".into(),
+            end_color: "#f5c2e7".into(),
+            ..Default::default()
+        };
+        let mut border = GradientBorder::from_theme(&theme, &config);
+        let area = Rect::new(0, 0, 30, 5);
+        let mut surface = Surface::empty(area);
+        surface.set_style(area, Style::default().bg(bg));
+        border.render_with_title(area, &mut surface, &theme, Some("Files"), false);
+        // " Files " starts at column 2
+        (2..9)
+            .map(|x| {
+                let cell = surface.get(x, 0).unwrap();
+                (cell.fg, cell.bg)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn titles_stay_readable_on_any_background() {
+        let theme = r##""ui.text" = { fg = "#586e75" }"##;
+        let cream = Color::Rgb(0xfd, 0xf6, 0xe3);
+        // Light background: the pale gradient can't be read, the title is drawn as text,
+        // on the background that was there.
+        for (fg, bg) in rendered_title(cream, theme) {
+            assert_eq!(fg, Color::Rgb(0x58, 0x6e, 0x75));
+            assert_eq!(bg, cream);
+        }
+        // Dark background: the gradient colors stand out, so they are kept.
+        let dark = Color::Rgb(0x1e, 0x1e, 0x2e);
+        for (fg, bg) in rendered_title(dark, theme) {
+            assert_eq!(fg, Color::Rgb(0xf5, 0xc2, 0xe7));
+            assert_eq!(bg, dark);
+        }
+        // The theme's own title style always wins.
+        let themed = r##""ui.popup.title" = { fg = "#ff0000" }"##;
+        for (fg, _) in rendered_title(dark, themed) {
+            assert_eq!(fg, Color::Rgb(0xff, 0, 0));
+        }
+    }
+
+    #[test]
+    fn title_contrast() {
+        let cream = Some(Color::Rgb(0xfd, 0xf6, 0xe3));
+        let dark = Some(Color::Rgb(0x1e, 0x1e, 0x2e));
+        let pale_pink = Color::Rgb(0xf5, 0xc2, 0xe7);
+        assert!(!readable_on(pale_pink, cream), "pale pink on cream");
+        assert!(readable_on(pale_pink, dark), "pale pink on a dark theme");
+        assert!(
+            readable_on(Color::Rgb(0x58, 0x6e, 0x75), cream),
+            "dark text on cream"
+        );
+        // unknown colors are left alone
+        assert!(readable_on(Color::Magenta, cream));
+        assert!(readable_on(pale_pink, None));
+    }
 
     fn default_config() -> GradientBorderConfig {
         GradientBorderConfig {
@@ -373,6 +643,15 @@ mod tests {
         assert_eq!(GradientBorder::parse_hex_color("#GGGGGG"), None);
         assert_eq!(GradientBorder::parse_hex_color("#12345G"), None);
         assert_eq!(GradientBorder::parse_hex_color("#-12345"), None);
+    }
+
+    #[test]
+    fn test_parse_hex_color_non_ascii_does_not_panic() {
+        // 7 bytes but 'é' is two bytes: slicing by byte offsets used to panic.
+        assert_eq!(GradientBorder::parse_hex_color("#fé0ff"), None);
+        assert_eq!(GradientBorder::parse_hex_color("#ab€"), None);
+        assert_eq!(GradientBorder::parse_hex_color("€abcd"), None);
+        assert_eq!(GradientBorder::parse_hex_color("#+1+2+3"), None);
     }
 
     #[test]
@@ -492,47 +771,104 @@ mod tests {
     #[test]
     fn test_border_chars_thickness_1_square() {
         let chars = GradientBorder::get_border_chars(1, false);
-        assert_eq!(chars, vec!["─", "│", "┌", "┐", "└", "┘"]);
+        assert_eq!(chars, ["─", "─", "│", "│", "┌", "┐", "└", "┘"]);
     }
 
     #[test]
     fn test_border_chars_thickness_1_rounded() {
         let chars = GradientBorder::get_border_chars(1, true);
-        assert_eq!(chars, vec!["─", "│", "╭", "╮", "╰", "╯"]);
+        assert_eq!(chars, ["─", "─", "│", "│", "╭", "╮", "╰", "╯"]);
     }
 
     #[test]
     fn test_border_chars_thickness_2() {
         let chars = GradientBorder::get_border_chars(2, false);
-        assert_eq!(chars, vec!["━", "┃", "┏", "┓", "┗", "┛"]);
+        assert_eq!(chars, ["━", "━", "┃", "┃", "┏", "┓", "┗", "┛"]);
     }
 
     #[test]
     fn test_border_chars_thickness_3_double() {
         let chars = GradientBorder::get_border_chars(3, false);
-        assert_eq!(chars, vec!["═", "║", "╔", "╗", "╚", "╝"]);
+        assert_eq!(chars, ["═", "═", "║", "║", "╔", "╗", "╚", "╝"]);
     }
 
     #[test]
     fn test_border_chars_thickness_4_block() {
+        // the half blocks fill the inner half of the top and bottom cells
         let chars = GradientBorder::get_border_chars(4, false);
-        assert_eq!(chars, vec!["▄", "█", "█", "█", "█", "█"]);
+        assert_eq!(chars, ["▄", "▀", "█", "█", "█", "█", "█", "█"]);
     }
 
     #[test]
     fn test_border_chars_thickness_5_full_block() {
         let chars = GradientBorder::get_border_chars(5, false);
-        assert_eq!(chars, vec!["▀", "█", "█", "█", "█", "█"]);
+        assert_eq!(chars, ["█"; 8]);
     }
 
     #[test]
     fn test_border_chars_invalid_thickness_fallback() {
         // Thickness 0 or > 5 should fallback to thin
         let chars = GradientBorder::get_border_chars(0, false);
-        assert_eq!(chars, vec!["─", "│", "┌", "┐", "└", "┘"]);
+        assert_eq!(chars, ["─", "─", "│", "│", "┌", "┐", "└", "┘"]);
 
         let chars = GradientBorder::get_border_chars(10, false);
-        assert_eq!(chars, vec!["─", "│", "┌", "┐", "└", "┘"]);
+        assert_eq!(chars, ["─", "─", "│", "│", "┌", "┐", "└", "┘"]);
+    }
+
+    /// The symbols of a rendered row.
+    fn row(surface: &Surface, y: u16) -> String {
+        let area = surface.area;
+        (area.left()..area.right())
+            .map(|x| surface.get(x, y).unwrap().symbol.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn block_borders_fill_the_inner_half_of_top_and_bottom() {
+        let area = Rect::new(0, 0, 4, 3);
+        let mut config = default_config();
+        config.thickness = 4;
+        let mut surface = Surface::empty(area);
+        GradientBorder::new(config).render(area, &mut surface, &Theme::default(), false);
+        assert_eq!(row(&surface, 0), "█▄▄█");
+        assert_eq!(row(&surface, 2), "█▀▀█");
+    }
+
+    #[test]
+    fn long_and_wide_titles_are_cut_to_fit() {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 12, 3);
+        let render = |title: &str| {
+            let mut surface = Surface::empty(area);
+            GradientBorder::new(default_config()).render_with_title(
+                area,
+                &mut surface,
+                &theme,
+                Some(title),
+                false,
+            );
+            row(&surface, 0)
+        };
+        // fits: " Files " from column 2
+        assert_eq!(render("Files"), "🭽▔ Files ▔▔🭾");
+        // too long: cut with an ellipsis, the corners stay
+        assert_eq!(render("a very long title"), "🭽▔ a ver… ▔🭾");
+        // wide characters take two columns each (the second cell is blank) and are
+        // never split
+        assert_eq!(render("日本語のタイトル"), "🭽▔ 日 本 … ▔▔🭾");
+        // a title longer than u16::MAX doesn't overflow
+        assert_eq!(render(&"x".repeat(70_000)), "🭽▔ xxxxx… ▔🭾");
+        // no room at all: only the border
+        let tiny = Rect::new(0, 0, 5, 2);
+        let mut surface = Surface::empty(tiny);
+        GradientBorder::new(default_config()).render_with_title(
+            tiny,
+            &mut surface,
+            &theme,
+            Some("Files"),
+            false,
+        );
+        assert_eq!(row(&surface, 0), "🭽▔▔▔🭾");
     }
 
     // ===========================================

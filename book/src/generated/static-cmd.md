@@ -52,6 +52,7 @@
 | `extend_till_prev_char` | Extend till previous occurrence of char | select: `` T `` |
 | `extend_prev_char` | Extend to previous occurrence of char | select: `` F `` |
 | `repeat_last_motion` | Repeat last motion | normal: `` <A-.> ``, select: `` <A-.> `` |
+| `repeat_last_insert` | Repeat last insert | normal: `` . ``, select: `` . `` |
 | `replace` | Replace with new char | normal: `` r ``, select: `` r `` |
 | `switch_to_alternate_case` | Switch to aLTERNATE cASE | normal: `` ~ ``, `` `a ``, select: `` ~ ``, `` `a `` |
 | `switch_to_uppercase` | Switch to UPPERCASE | normal: `` `u ``, select: `` `u `` |
@@ -72,6 +73,8 @@
 | `page_cursor_half_down` | Move page and cursor half down | normal: `` <C-d> ``, `` Z<C-d> ``, `` z<C-d> ``, `` Z<space> ``, `` z<space> ``, select: `` <C-d> ``, `` Z<C-d> ``, `` z<C-d> ``, `` Z<space> ``, `` z<space> `` |
 | `select_all` | Select whole document | normal: `` % ``, select: `` % `` |
 | `select_regex` | Select all regex matches inside selections | normal: `` s ``, select: `` s `` |
+| `select_all_textobjects_around` | Select all textobjects around selections | normal: `` mA ``, select: `` mA `` |
+| `select_all_textobjects_inner` | Select all textobjects inside selections | normal: `` mI ``, select: `` mI `` |
 | `split_selection` | Split selections on regex matches | normal: `` S ``, select: `` S `` |
 | `split_selection_on_newline` | Split selection on newlines | normal: `` <A-s> ``, select: `` <A-s> `` |
 | `merge_selections` | Merge selections | normal: `` <A-minus> ``, select: `` <A-minus> `` |
@@ -106,20 +109,60 @@
 | `append_mode` | Append after selection | normal: `` a ``, select: `` a `` |
 | `command_mode` | Enter command mode | normal: `` : ``, select: `` : `` |
 | `file_picker` | Open file picker | normal: `` <space>f ``, select: `` <space>f `` |
+| `recent_picker` | Open recent file picker | normal: `` <space>O ``, select: `` <space>O `` |
 | `file_picker_in_current_buffer_directory` | Open file picker at current buffer's directory |  |
 | `file_picker_in_current_directory` | Open file picker at current working directory | normal: `` <space>F ``, select: `` <space>F `` |
 | `file_explorer` | Open file explorer in workspace root | normal: `` <space>e ``, select: `` <space>e `` |
 | `file_explorer_in_current_buffer_directory` | Open file explorer at current buffer's directory | normal: `` <space>. ``, select: `` <space>. `` |
 | `file_explorer_in_current_directory` | Open file explorer at current working directory |  |
-| `explorer_toggle` | Toggle the explorer file tree panel | normal: `` <space>x ``, select: `` <space>x `` |
-| `explorer_focus` | Focus the explorer file tree panel (opening it if hidden) | normal: `` <C-w>x ``, `` <space>wx ``, select: `` <C-w>x ``, `` <space>wx `` |
-| `explorer_left` | Show the explorer panel pinned to the left |  |
-| `explorer_right` | Show the explorer panel pinned to the right |  |
-| `explorer_float` | Show the explorer panel as a floating window |  |
-| `explorer_float_toggle` | Toggle the explorer panel as a floating window | normal: `` <space>X ``, select: `` <space>X `` |
+| `diff_next_change` | Go to the next change of a side-by-side diff (the other side follows) |  |
+| `diff_stage` | Stage the change under the cursor of a side-by-side diff against git, or unstage it |  |
+| `diff_commit` | Commit what is staged: write the message (:w commits) |  |
+| `merge_next_conflict` | Go to the next conflict of the merge conflict resolver |  |
+| `merge_previous_conflict` | Go to the previous conflict of the merge conflict resolver |  |
+| `merge_take_local` | Resolve the conflict under the cursor with your side (local, ours) |  |
+| `merge_take_remote` | Resolve the conflict under the cursor with their side (remote, theirs) |  |
+| `merge_take_both` | Resolve the conflict under the cursor with both sides: yours, then theirs |  |
+| `merge_snap` | Line the other windows of the merge up with the cursor's line |  |
+| `merge_close` | Close the merge conflict resolver (the result stays) |  |
+| `diff_next_file` | Show the next changed file of a review in its side-by-side diff |  |
+| `diff_previous_file` | Show the previous changed file of a review in its side-by-side diff |  |
+| `diff_previous_change` | Go to the previous change of a side-by-side diff (the other side follows) |  |
+| `diff_snap` | Line the other side of a diff up with the cursor's line |  |
+| `diff_align_top` | Both sides of a diff to their first line |  |
+| `diff_align_bottom` | Both sides of a diff to their last line |  |
+| `diff_apply_left_to_right` | Replace the change under the cursor on the right side of a diff with the left side's lines |  |
+| `diff_close` | Close the side-by-side diff (the right side's buffer stays) |  |
+| `explorer` | Show the explorer on the side set by [editor.explorer] side (left, right or floating), or hide it when it is open | normal: `` <space>x ``, select: `` <space>x `` |
+| `explorer_focus` | Focus the explorer file tree panel (opening it if hidden) | normal: `` <C-h> ``, select: `` <C-h> `` |
+| `explorer_blur` | Move keyboard focus from the explorer file tree to the buffer area | normal: `` <C-l> ``, select: `` <C-l> `` |
+| `explorer_float` | Show the explorer as a floating window, or hide it when it is one | normal: `` <space>X ``, select: `` <space>X `` |
 | `explorer_refresh` | Refresh the explorer panel from disk |  |
 | `explorer_reveal` | Reveal the current file in the explorer panel |  |
+| `explorer_open` | In the explorer: expand the directory under the cursor, or open the file |  |
+| `explorer_open_vsplit` | In the explorer: open the file under the cursor in a vertical split |  |
+| `explorer_open_hsplit` | In the explorer: open the file under the cursor in a horizontal split |  |
+| `explorer_collapse` | In the explorer: collapse the directory under the cursor, or go to its parent |  |
+| `explorer_parent_folder` | In the explorer: move the cursor to the parent directory's row |  |
+| `explorer_first_row` | In the explorer: jump to the first row |  |
+| `explorer_last_row` | In the explorer: jump to the last row |  |
+| `explorer_filter` | In the explorer: type in the filter box |  |
+| `explorer_toggle_hidden` | In the explorer: show or hide hidden files |  |
+| `explorer_create` | In the explorer: create a file (a directory when the name ends in /) in the selected directory |  |
+| `explorer_create_folder` | In the explorer: create a directory in the selected directory |  |
+| `explorer_rename` | In the explorer: rename the entry under the cursor, or the marked entries |  |
+| `explorer_delete` | In the explorer: delete the entry under the cursor, or the marked entries |  |
+| `explorer_cut` | In the explorer: cut the entry under the cursor, or the marked entries, to move them with explorer_paste |  |
+| `explorer_copy` | In the explorer: copy the entry under the cursor, or the marked entries |  |
+| `explorer_paste` | In the explorer: paste what was cut or copied into the directory under the cursor |  |
+| `explorer_toggle_mark` | In the explorer: mark the entry under the cursor (or unmark it) and move down |  |
+| `explorer_mark_range` | In the explorer: mark every entry from the last one marked to the cursor |  |
+| `explorer_unmark_all` | In the explorer: unmark everything |  |
+| `explorer_close` | Close the explorer |  |
+| `explorer_leave` | In the explorer: unmark everything, else clear the filter, else hand the keyboard back to the editor |  |
 | `code_action` | Perform code action | normal: `` <space>a ``, select: `` <space>a `` |
+| `code_lens` | Run a code lens (run, test, ...) of the current line | normal: `` <space>A ``, select: `` <space>A `` |
+| `code_lens_picker` | Pick a code lens of the file to run | normal: `` <space>o ``, select: `` <space>o `` |
 | `code_action_picker` | Perform code action in a picker |  |
 | `buffer_picker` | Open buffer picker | normal: `` <space>b ``, select: `` <space>b `` |
 | `jumplist_picker` | Open jumplist picker | normal: `` <space>j ``, select: `` <space>j `` |
@@ -127,12 +170,17 @@
 | `syntax_symbol_picker` | Open symbol picker from syntax information |  |
 | `lsp_or_syntax_symbol_picker` | Open symbol picker from LSP or syntax information | normal: `` <space>s ``, select: `` <space>s `` |
 | `changed_file_picker` | Open changed file picker | normal: `` <space>g ``, select: `` <space>g `` |
+| `git_stash_picker` | Open git stash picker |  |
+| `git_file_history` | Browse commits that changed the current file |  |
+| `git_history` | Browse repository commits and the files they changed |  |
 | `select_references_to_symbol_under_cursor` | Select symbol references | normal: `` <space>h ``, select: `` <space>h `` |
 | `workspace_symbol_picker` | Open workspace symbol picker |  |
 | `syntax_workspace_symbol_picker` | Open workspace symbol picker from syntax information |  |
 | `lsp_or_syntax_workspace_symbol_picker` | Open workspace symbol picker from LSP or syntax information | normal: `` <space>S ``, select: `` <space>S `` |
 | `diagnostics_picker` | Open diagnostic picker | normal: `` <space>d ``, select: `` <space>d `` |
 | `workspace_diagnostics_picker` | Open workspace diagnostic picker | normal: `` <space>D ``, select: `` <space>D `` |
+| `todos_picker` | Show task tags (TODO, FIXME, ...) of the current file | normal: `` <space>t ``, select: `` <space>t `` |
+| `workspace_todos_picker` | Show task tags (TODO, FIXME, ...) of the workspace | normal: `` <space>T ``, select: `` <space>T `` |
 | `last_picker` | Open last picker | normal: `` <space>' ``, select: `` <space>' `` |
 | `insert_at_line_start` | Insert at start of line | normal: `` I ``, select: `` I `` |
 | `insert_at_line_end` | Insert at end of line | normal: `` A ``, select: `` A `` |
@@ -163,6 +211,11 @@
 | `goto_last_accessed_file` | Goto last accessed file | normal: `` ga ``, select: `` ga `` |
 | `goto_last_modified_file` | Goto last modified file | normal: `` gm ``, select: `` gm `` |
 | `goto_last_modification` | Goto last modification | normal: `` g. ``, select: `` g. `` |
+| `goto_older_change` | Goto older change (changelist) | normal: `` g; ``, select: `` g; `` |
+| `goto_newer_change` | Goto newer change (changelist) | normal: `` g, ``, select: `` g, `` |
+| `save_selections` | Save selections (in register ^ or the one picked) | normal: `` <A-Z> ``, select: `` <A-Z> `` |
+| `restore_selections` | Restore saved selections | normal: `` <A-z> ``, select: `` <A-z> `` |
+| `add_saved_selections` | Add saved selections to the selections | normal: `` <A-m> ``, select: `` <A-m> `` |
 | `goto_line` | Goto line | normal: `` G ``, select: `` G `` |
 | `goto_last_line` | Goto last line | normal: `` ge `` |
 | `extend_to_last_line` | Extend to last line | select: `` ge `` |
@@ -193,6 +246,11 @@
 | `extend_to_line_end` | Extend to line end | select: `` <end> `` |
 | `extend_to_line_end_newline` | Extend to line end |  |
 | `signature_help` | Show signature help |  |
+| `inline_completion_accept` | Accept the inline completion |  |
+| `inline_completion_dismiss` | Dismiss the inline completion |  |
+| `inline_completion_trigger` | Request an inline completion |  |
+| `inline_completion_next` | Show the next inline completion |  |
+| `inline_completion_prev` | Show the previous inline completion |  |
 | `smart_tab` | Insert tab if all cursors have all whitespace to their left; otherwise, run a separate command. | insert: `` <tab> `` |
 | `insert_tab` | Insert tab char | insert: `` <S-tab> `` |
 | `insert_newline` | Insert newline char | insert: `` <C-j> ``, `` <ret> `` |
@@ -218,6 +276,7 @@
 | `yank_joined_to_primary_clipboard` | Join and yank selections to primary clipboard |  |
 | `yank_main_selection_to_primary_clipboard` | Yank main selection to primary clipboard |  |
 | `replace_with_yanked` | Replace with yanked text | normal: `` R ``, select: `` R `` |
+| `replace_selections_with_text` | Replace selections with typed text (repeat with .) | normal: `` <A-r> ``, select: `` <A-r> `` |
 | `replace_selections_with_clipboard` | Replace selections by clipboard content | normal: `` <space>R ``, select: `` <space>R `` |
 | `replace_selections_with_primary_clipboard` | Replace selections by primary clipboard |  |
 | `paste_after` | Paste after selection | normal: `` p ``, select: `` p `` |
@@ -273,6 +332,10 @@
 | `vsplit_new` | Vertical right split scratch buffer | normal: `` <C-w>nv ``, `` <space>wnv ``, `` <C-w>n<C-v> ``, `` <space>wn<C-v> ``, select: `` <C-w>nv ``, `` <space>wnv ``, `` <C-w>n<C-v> ``, `` <space>wn<C-v> `` |
 | `wclose` | Close window | normal: `` <C-w>q ``, `` <space>wq ``, `` <C-w><C-q> ``, `` <space>w<C-q> ``, select: `` <C-w>q ``, `` <space>wq ``, `` <C-w><C-q> ``, `` <space>w<C-q> `` |
 | `wonly` | Close windows except current | normal: `` <C-w>o ``, `` <space>wo ``, `` <C-w><C-o> ``, `` <space>w<C-o> ``, select: `` <C-w>o ``, `` <space>wo ``, `` <C-w><C-o> ``, `` <space>w<C-o> `` |
+| `tab_new` | Open the current buffer in a new tab page | normal: `` <C-w>T ``, `` <space>wT ``, select: `` <C-w>T ``, `` <space>wT `` |
+| `tab_close` | Close the tab page (its windows) | normal: `` <C-w>X ``, `` <space>wX ``, select: `` <C-w>X ``, `` <space>wX `` |
+| `tab_next` | Show the next tab page | normal: `` <C-w>] ``, `` <space>w] ``, select: `` <C-w>] ``, `` <space>w] `` |
+| `tab_previous` | Show the previous tab page | normal: `` <C-w>[ ``, `` <space>w[ ``, select: `` <C-w>[ ``, `` <space>w[ `` |
 | `select_register` | Select register | normal: `` " ``, select: `` " `` |
 | `insert_register` | Insert register | insert: `` <C-r> `` |
 | `copy_between_registers` | Copy between two registers |  |
@@ -296,8 +359,12 @@
 | `select_textobject_around_comment` | Select around comment (tree-sitter) | normal: `` mac ``, select: `` mac `` |
 | `select_textobject_inside_test` | Select inside test (tree-sitter) | normal: `` miT ``, select: `` miT `` |
 | `select_textobject_around_test` | Select around test (tree-sitter) | normal: `` maT ``, select: `` maT `` |
+| `select_textobject_inside_indentation` | Select inside indentation block | normal: `` mii ``, select: `` mii `` |
+| `select_textobject_around_indentation` | Select around indentation block | normal: `` mai ``, select: `` mai `` |
 | `select_textobject_inside_entry` | Select inside data structure entry (tree-sitter) | normal: `` mie ``, select: `` mie `` |
 | `select_textobject_around_entry` | Select around data structure entry (tree-sitter) | normal: `` mae ``, select: `` mae `` |
+| `select_textobject_inside_xml_element` | Select inside (X)HTML element (tree-sitter) | normal: `` mix ``, select: `` mix `` |
+| `select_textobject_around_xml_element` | Select around (X)HTML element (tree-sitter) | normal: `` max ``, select: `` max `` |
 | `select_textobject_inside_paragraph` | Select inside paragraph | normal: `` mip ``, select: `` mip `` |
 | `select_textobject_around_paragraph` | Select around paragraph | normal: `` map ``, select: `` map `` |
 | `select_textobject_inside_closest_surrounding_pair` | Select inside closest surrounding pair (tree-sitter) | normal: `` mim ``, select: `` mim `` |
@@ -326,7 +393,7 @@
 | `goto_prev_paragraph` | Goto previous paragraph | normal: `` [p ``, select: `` [p `` |
 | `dap_launch` | Launch debug target | normal: `` <space>Gl ``, select: `` <space>Gl `` |
 | `dap_restart` | Restart debugging session | normal: `` <space>Gr ``, select: `` <space>Gr `` |
-| `dap_toggle_breakpoint` | Toggle breakpoint | normal: `` <space>Gb ``, select: `` <space>Gb `` |
+| `dap_toggle_breakpoints` | Toggle breakpoints | normal: `` <space>Gb ``, select: `` <space>Gb `` |
 | `dap_continue` | Continue program execution | normal: `` <space>Gc ``, select: `` <space>Gc `` |
 | `dap_pause` | Pause program execution | normal: `` <space>Gh ``, select: `` <space>Gh `` |
 | `dap_step_in` | Step in | normal: `` <space>Gi ``, select: `` <space>Gi `` |
@@ -338,6 +405,7 @@
 | `dap_edit_log` | Edit breakpoint log message on current line | normal: `` <space>G<C-l> ``, select: `` <space>G<C-l> `` |
 | `dap_switch_thread` | Switch current thread | normal: `` <space>Gst ``, select: `` <space>Gst `` |
 | `dap_switch_stack_frame` | Switch stack frame | normal: `` <space>Gsf ``, select: `` <space>Gsf `` |
+| `dap_switch_session` | Switch debug session | normal: `` <space>Gss ``, select: `` <space>Gss `` |
 | `dap_enable_exceptions` | Enable exception breakpoints | normal: `` <space>Ge ``, select: `` <space>Ge `` |
 | `dap_disable_exceptions` | Disable exception breakpoints | normal: `` <space>GE ``, select: `` <space>GE `` |
 | `shell_pipe` | Pipe selections through shell command | normal: `` \| ``, select: `` \| `` |
@@ -357,8 +425,28 @@
 | `goto_next_tabstop` | Goto next snippet placeholder |  |
 | `goto_prev_tabstop` | Goto next snippet placeholder |  |
 | `blame_line` | Show blame for the current line | normal: `` <space>B ``, select: `` <space>B `` |
+| `blame_details` | Show commit details for the current line in a popup |  |
+| `snippet_picker` | Open the snippet picker | normal: `` <space>i ``, select: `` <space>i `` |
+| `add_to_quicklist` | Add the current location to the quicklist | normal: `` <A-q> ``, select: `` <A-q> `` |
+| `quicklist_next` | Go to the next quicklist entry | normal: `` ]q ``, select: `` ]q `` |
+| `quicklist_prev` | Go to the previous quicklist entry | normal: `` [q ``, select: `` [q `` |
+| `quicklist_next_in_file` | Go to the next quicklist entry in this file | normal: `` ]l ``, select: `` ]l `` |
+| `quicklist_prev_in_file` | Go to the previous quicklist entry in this file | normal: `` [l ``, select: `` [l `` |
+| `quicklist_picker` | Open the quicklist picker | normal: `` <space>q ``, select: `` <space>q `` |
+| `add_to_location_list` | Add the current location to the location list of the window |  |
+| `location_list_next` | Go to the next entry of the window's location list | normal: `` ]L ``, select: `` ]L `` |
+| `location_list_prev` | Go to the previous entry of the window's location list | normal: `` [L ``, select: `` [L `` |
+| `location_list_picker` | Open the location list of the window (like :lopen) | normal: `` <space><A-q> ``, select: `` <space><A-q> `` |
+| `undo_tree` | Show the undo tree: every revision of the buffer, branches included | normal: `` <space>u ``, select: `` <space>u `` |
+| `quickfix` | Show the quickfix panel with the focus (the last list it showed, or the quicklist), or hide it when it is open | normal: `` <space>Q ``, select: `` <space>Q `` |
+| `quickfix_focus` | Focus the quickfix panel (shows the quicklist in it when it is closed, like :copen) |  |
+| `restore_change` | Restore the changes touched by the selections from the diff base (HEAD) |  |
 | `rotate_selections_first` | Make the first selection your primary one |  |
 | `rotate_selections_last` | Make the last selection your primary one |  |
-| `fold` | Fold text objects | normal: `` Zf ``, `` zf ``, select: `` Zf ``, `` zf `` |
-| `unfold` | Unfold text objects | normal: `` ZF ``, `` zF ``, select: `` ZF ``, `` zF `` |
-| `toggle_fold` | Toggle fold for the text object at the primary cursor | normal: `` Z<A-f> ``, `` z<A-f> ``, select: `` Z<A-f> ``, `` z<A-f> `` |
+| `fold` | Fold the text object under the cursor (else the language server's folding range, else the indented block) | normal: `` Zf ``, `` zf ``, select: `` Zf ``, `` zf `` |
+| `unfold` | Open the folds at the cursor's line | normal: `` ZF ``, `` Zo ``, `` zF ``, `` zo ``, select: `` ZF ``, `` Zo ``, `` zF ``, `` zo `` |
+| `unfold_recursive` | Open the folds at the cursor's line and the folds inside them | normal: `` ZO ``, `` zO ``, select: `` ZO ``, `` zO `` |
+| `toggle_fold` | Open the fold at the cursor's line, or fold there | normal: `` Za ``, `` za ``, `` Z<A-f> ``, `` z<A-f> ``, select: `` Za ``, `` za ``, `` Z<A-f> ``, `` z<A-f> `` |
+| `fold_all` | Fold every text object of the document (else every folding range, else every indented block) | normal: `` ZM ``, `` zM ``, select: `` ZM ``, `` zM `` |
+| `unfold_all` | Unfold everything | normal: `` ZR ``, `` zR ``, select: `` ZR ``, `` zR `` |
+| `fold_indent` | Fold the block of more indented lines the cursor is in | normal: `` Zi ``, `` zi ``, select: `` Zi ``, `` zi `` |

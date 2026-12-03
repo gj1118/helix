@@ -17,7 +17,9 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "F" => find_prev_char,
         "r" => replace,
         "R" => replace_with_yanked,
+        "A-r" => replace_selections_with_text,
         "A-." =>  repeat_last_motion,
+        "." => repeat_last_insert,
 
         "~" => switch_to_alternate_case,
         "`" => { "Case"
@@ -84,6 +86,8 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "k" => move_line_up,
             "j" => move_line_down,
             "." => goto_last_modification,
+            ";" => goto_older_change,
+            "," => goto_newer_change,
             "w" => goto_word,
         },
         ":" => command_mode,
@@ -124,6 +128,10 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "x" => extend_line_below,
         "X" => extend_to_line_bounds,
         "A-x" => shrink_to_line_bounds,
+        // saved selections (Kakoune's marks: `Z` / `z`, here with Alt as `z` is the view)
+        "A-Z" => save_selections,
+        "A-z" => restore_selections,
+        "A-m" => add_saved_selections,
 
         "m" => { "Match"
             "m" => match_brackets,
@@ -134,6 +142,7 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "w" => select_textobject_inside_word,
                 "W" => select_textobject_inside_WORD,
                 "p" => select_textobject_inside_paragraph,
+                "i" => select_textobject_inside_indentation,
                 "t" => select_textobject_inside_type,
                 "f" => select_textobject_inside_function,
                 "a" => select_textobject_inside_parameter,
@@ -142,11 +151,13 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "e" => select_textobject_inside_entry,
                 "m" => select_textobject_inside_closest_surrounding_pair,
                 "g" => select_textobject_inside_change,
+                "x" => select_textobject_inside_xml_element,
             },
             "a" => { "Match around" fallback=select_textobject_around_surrounding_pair
                 "w" => select_textobject_around_word,
                 "W" => select_textobject_around_WORD,
                 "p" => select_textobject_around_paragraph,
+                "i" => select_textobject_around_indentation,
                 "t" => select_textobject_around_type,
                 "f" => select_textobject_around_function,
                 "a" => select_textobject_around_parameter,
@@ -155,7 +166,10 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "e" => select_textobject_around_entry,
                 "m" => select_textobject_around_closest_surrounding_pair,
                 "g" => select_textobject_around_change,
+                "x" => select_textobject_around_xml_element,
             },
+            "A" => select_all_textobjects_around,
+            "I" => select_all_textobjects_inner,
         },
         "[" => { "Left bracket" fallback=select_textobject_inside_prev_pair
             "d" => goto_prev_diag,
@@ -170,6 +184,9 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "T" => goto_prev_test,
             "p" => goto_prev_paragraph,
             "x" => goto_prev_xml_element,
+            "q" => quicklist_prev,
+            "l" => quicklist_prev_in_file,
+            "L" => location_list_prev,
             "space" => add_newline_above,
         },
         "]" => { "Right bracket" fallback=select_textobject_inside_next_pair
@@ -185,6 +202,9 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "T" => goto_next_test,
             "p" => goto_next_paragraph,
             "x" => goto_next_xml_element,
+            "q" => quicklist_next,
+            "l" => quicklist_next_in_file,
+            "L" => location_list_next,
             "space" => add_newline_below,
         },
 
@@ -194,6 +214,8 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "N" => search_prev,
         "*" => search_selection_detect_word_boundaries,
         "A-*" => search_selection,
+
+        "A-q" => add_to_quicklist,
 
         "u" => undo,
         "U" => redo,
@@ -242,6 +264,10 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "C-j" => move_lines_down,
 
         "C-w" => { "Window"
+            "T" => tab_new,
+            "X" => tab_close,
+            "]" => tab_next,
+            "[" => tab_previous,
             "C-w" | "w" => rotate_view,
             "C-s" | "s" => hsplit,
             "C-v" | "v" => vsplit,
@@ -258,7 +284,6 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "J" | "S-down" => swap_view_down,
             "K" | "S-up" => swap_view_up,
             "L" | "S-right" => swap_view_right,
-            "x" => explorer_focus,
             "n" => { "New split scratch buffer"
                 "C-s" | "s" => hsplit_new,
                 "C-v" | "v" => vsplit_new,
@@ -267,6 +292,11 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
 
         // move under <space>c
         "C-c" => toggle_comments,
+
+        // to the explorer and back to the buffer, whatever side the explorer is on (`C-w h`
+        // / `C-w l` move by direction, the explorer included)
+        "C-h" => explorer_focus,
+        "C-l" => explorer_blur,
 
         // z family for save/restore/combine from/to sels from register
 
@@ -277,23 +307,30 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
         "space" => { "Space"
             "f" => file_picker,
             "F" => file_picker_in_current_directory,
+            // "oldfiles", as in Vim (`Space l` searches the buffer in this editor)
+            "O" => recent_picker,
             "e" => file_explorer,
             "." => file_explorer_in_current_buffer_directory,
-            "x" => explorer_toggle,
-            "X" => explorer_float_toggle,
+            "x" => explorer,
+            "X" => explorer_float,
+            "Q" => quickfix,
             "b" => buffer_picker,
             "j" => jumplist_picker,
             "s" => lsp_or_syntax_symbol_picker,
             "S" => lsp_or_syntax_workspace_symbol_picker,
             "d" => diagnostics_picker,
             "D" => workspace_diagnostics_picker,
+            "t" => todos_picker,
+            "T" => workspace_todos_picker,
             "g" => changed_file_picker,
             "a" => code_action,
+            "A" => code_lens,
+            "o" => code_lens_picker,
             "'" => last_picker,
             "G" => { "Debug (experimental)" sticky=true
                 "l" => dap_launch,
                 "r" => dap_restart,
-                "b" => dap_toggle_breakpoint,
+                "b" => dap_toggle_breakpoints,
                 "c" => dap_continue,
                 "h" => dap_pause,
                 "i" => dap_step_in,
@@ -306,12 +343,17 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "s" => { "Switch"
                     "t" => dap_switch_thread,
                     "f" => dap_switch_stack_frame,
+                    "s" => dap_switch_session,
                     // sl, sb
                 },
                 "e" => dap_enable_exceptions,
                 "E" => dap_disable_exceptions,
             },
             "w" => { "Window"
+                "T" => tab_new,
+                "X" => tab_close,
+                "]" => tab_next,
+                "[" => tab_previous,
                 "C-w" | "w" => rotate_view,
                 "C-s" | "s" => hsplit,
                 "C-v" | "v" => vsplit,
@@ -328,7 +370,6 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "J" | "S-down" => swap_view_down,
                 "K" | "S-up" => swap_view_up,
                 "L" | "S-right" => swap_view_right,
-                "x" => explorer_focus,
                 "n" => { "New split scratch buffer"
                     "C-s" | "s" => hsplit_new,
                     "C-v" | "v" => vsplit_new,
@@ -351,6 +392,10 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "A-c" => toggle_line_comments,
             "?" => command_palette,
             "B" => blame_line,
+            "i" => snippet_picker,
+            "q" => quicklist_picker,
+            "A-q" => location_list_picker,
+            "u" => undo_tree,
         },
         "z" => { "View"
             "z" | "c" => align_view_center,
@@ -365,8 +410,12 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "C-d" | "space" => page_cursor_half_down,
 
             "f" => fold,
-            "F" => unfold,
-            "A-f" => toggle_fold,
+            "F" | "o" => unfold,
+            "O" => unfold_recursive,
+            "a" | "A-f" => toggle_fold,
+            "i" => fold_indent,
+            "M" => fold_all,
+            "R" => unfold_all,
 
             "/" => search,
             "?" => rsearch,
@@ -386,8 +435,12 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
             "C-d" | "space" => page_cursor_half_down,
 
             "f" => fold,
-            "F" => unfold,
-            "A-f" => toggle_fold,
+            "F" | "o" => unfold,
+            "O" => unfold_recursive,
+            "a" | "A-f" => toggle_fold,
+            "i" => fold_indent,
+            "M" => fold_all,
+            "R" => unfold_all,
 
             "/" => search,
             "?" => rsearch,

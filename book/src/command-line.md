@@ -58,8 +58,9 @@ The following variables are supported:
 Aside from editor variables, the following expansions may be used:
 
 * Unicode `%u{..}`. The contents may contain up to six hexadecimal numbers corresponding to a Unicode codepoint value. For example `:echo %u{25CF}` prints `●` to the statusline.
-* Shell `%sh{..}`. The contents are passed to the configured shell command. For example `:echo %sh{echo "20 * 5" | bc}` may print `100` on the statusline on when using a shell with `echo` and the `bc` calculator installed. Shell expansions are evaluated recursively. `%sh{echo '%{buffer_name}:%{cursor_line}'}` for example executes a command like `echo 'README.md:1'`: the variables within the `%sh{..}` expansion are evaluated before executing the shell command.
+* Shell `%sh{..}`. The contents are passed to the configured shell command. For example `:echo %sh{echo "20 * 5" | bc}` may print `100` on the statusline on when using a shell with `echo` and the `bc` calculator installed. Shell expansions are evaluated recursively. `%sh{echo '%{buffer_name}:%{cursor_line}'}` for example executes a command like `echo 'README.md:1'`: the variables within the `%sh{..}` expansion are evaluated before executing the shell command. The command it is part of waits for the shell command, so one that runs for more than 10 seconds is stopped and the expansion fails (`` `sleep 30` was stopped after 10 seconds ``) instead of freezing the editor; run longer commands with `:sh` or `:run-shell-command`, which do not wait.
 * Register `%reg{..}`. The contents should be a single character representing the register name. For example, `:set-register a hello world` followed by `echo %reg{a}` prints `hello world` to the statusline.
+* Positional argument `%arg{..}`. Within a [custom command](./custom-commands.md), the contents are a zero-based argument index. For example, `%arg{0}` expands to the first argument passed to the custom command. Missing arguments expand to an empty string. Outside a custom command it is an error.
 
 As mentioned above, double quotes can be used to surround arguments containing spaces but also support expansions within the quoted content unlike single quotes or backticks. For example `:echo "circle: %u{25CF}"` prints `circle: ●` to the statusline while `:echo 'circle: %u{25CF}'` prints `circle: %u{25CF}`.
 
@@ -88,3 +89,42 @@ The `:set-option` and `:toggle-option` commands use regular parsing for the firs
 When providing multiple values to `:toggle-option` there should be no duplicates. `:toggle-option indent-heuristic hybrid simple tree-sitter simple` for example would only toggle between "hybrid" and "tree-sitter" values.
 
 `:lsp-workspace-command` works similarly to `:toggle-option`. The first argument (if present) is parsed according to normal rules. The rest of the line is parsed as JSON values. Unlike `:toggle-option`, string arguments for a command must be quoted. For example `:lsp-workspace-command lsp.Command "foo" "bar"`.
+
+## Opening URLs
+
+`:open` (`:o`, `:e`) takes `http://` and `https://` URLs too, like Neovim's `:edit https://...`:
+the page is fetched in the background with `curl` (which must be installed) and shown in a buffer
+of its own, titled with the URL. Its language comes from the URL's file extension, else from
+the server's content type (`application/json`, `text/markdown`, ...), so it is highlighted.
+
+```text
+:open https://raw.githubusercontent.com/helix-editor/helix/master/README.md
+:vsplit https://api.github.com/repos/helix-editor/helix
+```
+
+- The buffer has no file: edit it freely, and `:write <path>` to keep it.
+- Redirects are followed; a fetch takes at most 30 seconds and 20 MiB. A failed one (a 404, no
+  network) is reported in the status line and opens nothing; a response that is not text is
+  refused.
+- `:vsplit` and `:hsplit` open URLs too. A [plugin](./plugins.md) needs the `shell` permission
+  to open one (it runs `curl` and reaches the network).
+
+## Popup style
+
+By default the command line sits on the bottom line. With `[editor.cmdline] style = "popup"` it
+is drawn as a centered popup instead, in the style of noice.nvim. The popup shows an icon for the
+kind of prompt (search, command, shell or other: what the prompt is, not what is typed in it)
+and grows with the input between `min-popup-width` and `max-popup-width` columns; a longer input
+scrolls. Like the bottom command line, it suggests the last entry of the prompt's history while
+nothing is typed, highlights the regex of a search, and shows the documentation of the command
+typed (below the popup and its completions). `use-full-height = true` lets the popup use the full
+terminal height instead of leaving the bottom line free. `position` places it: in the upper
+third (`"default"`), at the `"top"`, in the `"center"`, at the `"bottom"` (with its completions
+and help above it) or right below the line of the `"cursor"`. All of these options are listed in
+[`[editor.cmdline]`](./editor.md#editorcmdline-section).
+
+```toml
+[editor.cmdline]
+style = "popup"
+show-icons = true
+```

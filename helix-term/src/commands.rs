@@ -1,7 +1,25 @@
 pub(crate) mod dap;
+pub(crate) mod dap_variables;
+pub(crate) mod diff;
+pub(crate) mod git;
+pub(crate) mod git_history;
 pub(crate) mod lsp;
+pub(crate) mod merge;
 pub(crate) mod notification;
+pub(crate) mod quicklist;
+pub(crate) mod snippets;
 pub(crate) mod syntax;
+pub(crate) mod todos;
+pub(crate) mod url_buffer;
+pub(crate) use diff::{
+    diff_align_bottom, diff_align_top, diff_apply_left_to_right, diff_close, diff_commit,
+    diff_next_change, diff_next_file, diff_previous_change, diff_previous_file, diff_snap,
+    diff_stage,
+};
+pub(crate) use merge::{
+    merge_close, merge_next_conflict, merge_previous_conflict, merge_snap, merge_take_both,
+    merge_take_local, merge_take_remote,
+};
 pub(crate) mod typed;
 
 pub use dap::*;
@@ -11,11 +29,12 @@ use helix_stdx::{
     path::{self, find_paths},
     rope::{self, RopeSliceExt},
 };
-use helix_vcs::{FileChange, Hunk};
+use helix_vcs::Hunk;
 use helix_view::document::LineBlameError;
 pub use lsp::*;
 pub use notification::*;
 pub use syntax::*;
+pub use todos::*;
 use tui::{
     text::{Span, Spans},
     widgets::Cell,
@@ -63,7 +82,7 @@ use helix_view::{
     persistence,
     theme::Style,
     tree::{self, Dimension, Resize},
-    view::View,
+    view::{Jump, View},
     Document, DocumentId, Editor, ViewId,
 };
 
@@ -79,10 +98,7 @@ use crate::{
 };
 
 use crate::job::{self, Jobs};
-use std::{
-    cmp::Ordering, collections::HashSet, error::Error, fmt, future::Future, io::Read,
-    num::NonZeroUsize,
-};
+use std::{cmp::Ordering, collections::HashSet, fmt, future::Future, io::Read, num::NonZeroUsize};
 
 use std::{
     borrow::Cow,
@@ -93,6 +109,7 @@ use helix_stdx::Url;
 use serde::de::{self, Deserialize, Deserializer};
 use std::sync::LazyLock;
 
+use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks, BinaryDetection, SearcherBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
@@ -115,6 +132,29 @@ pub struct Context<'a> {
     pub on_next_key_callback: Option<(OnKeyCallback, OnKeyCallbackKind)>,
     pub jobs: &'a mut Jobs,
     pub plugin_manager: Option<std::sync::Arc<PluginManager>>,
+}
+
+/// Runs plugin action `id` (a key a plugin added to the diff viewer, the explorer or the
+/// quickfix panel) with `context`; an error is shown.
+pub fn run_plugin_action(
+    editor: &mut Editor,
+    plugin_manager: Option<&PluginManager>,
+    id: u64,
+    context: helix_view::plugin_ui::ActionContext,
+) {
+    let Some(plugin) = editor
+        .plugin_actions
+        .get(id)
+        .map(|action| action.plugin.clone())
+    else {
+        return;
+    };
+    let Some(plugin_manager) = plugin_manager else {
+        return;
+    };
+    if let Err(err) = plugin_manager.run_action(editor, &plugin, id, &context) {
+        editor.set_error(format!("{plugin}: {err}"));
+    }
 }
 
 impl Context<'_> {
@@ -252,20 +292,55 @@ macro_rules! static_commands {
     }
 }
 
+/// The names of the typable commands (`write`, `buffer-close`...), without their aliases.
+pub fn typable_command_names() -> impl Iterator<Item = &'static str> {
+    typed::TYPABLE_COMMAND_LIST
+        .iter()
+        .map(|command| command.name)
+}
+
 impl MappableCommand {
     pub fn execute(&self, cx: &mut Context) {
         match &self {
             Self::Typable { name, args, doc: _ } => {
-                if let Some(command) = typed::TYPABLE_COMMAND_MAP.get(name.as_str()) {
+                // a custom command (which may shadow a built-in one)
+                let custom = cx.editor.config().commands.get(name.as_str()).cloned();
+                if let Some(custom) = custom {
+                    // the register selected (`"a`) is seen by the commands it runs
+                    cx.editor.selected_register = cx.register;
+                    let mut compositor_cx = compositor::Context {
+                        editor: cx.editor,
+                        jobs: cx.jobs,
+                        scroll: None,
+                        plugin_manager: cx.plugin_manager.clone(),
+                    };
+                    let res = typed::run_custom_command(
+                        &mut compositor_cx,
+                        name,
+                        &custom,
+                        args,
+                        PromptEvent::Validate,
+                    );
+                    compositor_cx.editor.selected_register = None;
+                    if let Err(e) = res {
+                        compositor_cx.editor.set_error(format!("{}", e));
+                    }
+                    // what the commands asked of the compositor
+                    for callback in std::mem::take(&mut cx.callback) {
+                        compositor::defer(callback);
+                    }
+                } else if let Some(command) = typed::TYPABLE_COMMAND_MAP.get(name.as_str()) {
+                    // Set the register early so it can be seen by the typable command
+                    cx.editor.selected_register = cx.register;
                     let mut cx = compositor::Context {
                         editor: cx.editor,
                         jobs: cx.jobs,
                         scroll: None,
                         plugin_manager: cx.plugin_manager.clone(),
                     };
-                    if let Err(e) =
-                        typed::execute_command(&mut cx, command, args, PromptEvent::Validate)
-                    {
+                    let res = typed::execute_command(&mut cx, command, args, PromptEvent::Validate);
+                    cx.editor.selected_register = None;
+                    if let Err(e) = res {
                         cx.editor.set_error(format!("{}", e));
                     }
                 } else if let Some(plugin_manager) = &cx.plugin_manager {
@@ -369,6 +444,7 @@ impl MappableCommand {
         extend_till_prev_char, "Extend till previous occurrence of char",
         extend_prev_char, "Extend to previous occurrence of char",
         repeat_last_motion, "Repeat last motion",
+        repeat_last_insert, "Repeat last insert",
         replace, "Replace with new char",
         switch_to_alternate_case, "Switch to aLTERNATE cASE",
         switch_to_uppercase, "Switch to UPPERCASE",
@@ -389,6 +465,8 @@ impl MappableCommand {
         page_cursor_half_down, "Move page and cursor half down",
         select_all, "Select whole document",
         select_regex, "Select all regex matches inside selections",
+        select_all_textobjects_around, "Select all textobjects around selections",
+        select_all_textobjects_inner, "Select all textobjects inside selections",
         split_selection, "Split selections on regex matches",
         split_selection_on_newline, "Split selection on newlines",
         merge_selections, "Merge selections",
@@ -423,20 +501,60 @@ impl MappableCommand {
         append_mode, "Append after selection",
         command_mode, "Enter command mode",
         file_picker, "Open file picker",
+        recent_picker, "Open recent file picker",
         file_picker_in_current_buffer_directory, "Open file picker at current buffer's directory",
         file_picker_in_current_directory, "Open file picker at current working directory",
         file_explorer, "Open file explorer in workspace root",
         file_explorer_in_current_buffer_directory, "Open file explorer at current buffer's directory",
         file_explorer_in_current_directory, "Open file explorer at current working directory",
-        explorer_toggle, "Toggle the explorer file tree panel",
+        diff_next_change, "Go to the next change of a side-by-side diff (the other side follows)",
+        diff_stage, "Stage the change under the cursor of a side-by-side diff against git, or unstage it",
+        diff_commit, "Commit what is staged: write the message (:w commits)",
+        merge_next_conflict, "Go to the next conflict of the merge conflict resolver",
+        merge_previous_conflict, "Go to the previous conflict of the merge conflict resolver",
+        merge_take_local, "Resolve the conflict under the cursor with your side (local, ours)",
+        merge_take_remote, "Resolve the conflict under the cursor with their side (remote, theirs)",
+        merge_take_both, "Resolve the conflict under the cursor with both sides: yours, then theirs",
+        merge_snap, "Line the other windows of the merge up with the cursor's line",
+        merge_close, "Close the merge conflict resolver (the result stays)",
+        diff_next_file, "Show the next changed file of a review in its side-by-side diff",
+        diff_previous_file, "Show the previous changed file of a review in its side-by-side diff",
+        diff_previous_change, "Go to the previous change of a side-by-side diff (the other side follows)",
+        diff_snap, "Line the other side of a diff up with the cursor's line",
+        diff_align_top, "Both sides of a diff to their first line",
+        diff_align_bottom, "Both sides of a diff to their last line",
+        diff_apply_left_to_right, "Replace the change under the cursor on the right side of a diff with the left side's lines",
+        diff_close, "Close the side-by-side diff (the right side's buffer stays)",
+        explorer, "Show the explorer on the side set by [editor.explorer] side (left, right or floating), or hide it when it is open",
         explorer_focus, "Focus the explorer file tree panel (opening it if hidden)",
-        explorer_left, "Show the explorer panel pinned to the left",
-        explorer_right, "Show the explorer panel pinned to the right",
-        explorer_float, "Show the explorer panel as a floating window",
-        explorer_float_toggle, "Toggle the explorer panel as a floating window",
+        explorer_blur, "Move keyboard focus from the explorer file tree to the buffer area",
+        explorer_float, "Show the explorer as a floating window, or hide it when it is one",
         explorer_refresh, "Refresh the explorer panel from disk",
         explorer_reveal, "Reveal the current file in the explorer panel",
+        explorer_open, "In the explorer: expand the directory under the cursor, or open the file",
+        explorer_open_vsplit, "In the explorer: open the file under the cursor in a vertical split",
+        explorer_open_hsplit, "In the explorer: open the file under the cursor in a horizontal split",
+        explorer_collapse, "In the explorer: collapse the directory under the cursor, or go to its parent",
+        explorer_parent_folder, "In the explorer: move the cursor to the parent directory's row",
+        explorer_first_row, "In the explorer: jump to the first row",
+        explorer_last_row, "In the explorer: jump to the last row",
+        explorer_filter, "In the explorer: type in the filter box",
+        explorer_toggle_hidden, "In the explorer: show or hide hidden files",
+        explorer_create, "In the explorer: create a file (a directory when the name ends in /) in the selected directory",
+        explorer_create_folder, "In the explorer: create a directory in the selected directory",
+        explorer_rename, "In the explorer: rename the entry under the cursor, or the marked entries",
+        explorer_delete, "In the explorer: delete the entry under the cursor, or the marked entries",
+        explorer_cut, "In the explorer: cut the entry under the cursor, or the marked entries, to move them with explorer_paste",
+        explorer_copy, "In the explorer: copy the entry under the cursor, or the marked entries",
+        explorer_paste, "In the explorer: paste what was cut or copied into the directory under the cursor",
+        explorer_toggle_mark, "In the explorer: mark the entry under the cursor (or unmark it) and move down",
+        explorer_mark_range, "In the explorer: mark every entry from the last one marked to the cursor",
+        explorer_unmark_all, "In the explorer: unmark everything",
+        explorer_close, "Close the explorer",
+        explorer_leave, "In the explorer: unmark everything, else clear the filter, else hand the keyboard back to the editor",
         code_action, "Perform code action",
+        code_lens, "Run a code lens (run, test, ...) of the current line",
+        code_lens_picker, "Pick a code lens of the file to run",
         code_action_picker, "Perform code action in a picker",
         buffer_picker, "Open buffer picker",
         jumplist_picker, "Open jumplist picker",
@@ -444,12 +562,17 @@ impl MappableCommand {
         syntax_symbol_picker, "Open symbol picker from syntax information",
         lsp_or_syntax_symbol_picker, "Open symbol picker from LSP or syntax information",
         changed_file_picker, "Open changed file picker",
+        git_stash_picker, "Open git stash picker",
+        git_file_history, "Browse commits that changed the current file",
+        git_history, "Browse repository commits and the files they changed",
         select_references_to_symbol_under_cursor, "Select symbol references",
         workspace_symbol_picker, "Open workspace symbol picker",
         syntax_workspace_symbol_picker, "Open workspace symbol picker from syntax information",
         lsp_or_syntax_workspace_symbol_picker, "Open workspace symbol picker from LSP or syntax information",
         diagnostics_picker, "Open diagnostic picker",
         workspace_diagnostics_picker, "Open workspace diagnostic picker",
+        todos_picker, "Show task tags (TODO, FIXME, ...) of the current file",
+        workspace_todos_picker, "Show task tags (TODO, FIXME, ...) of the workspace",
         last_picker, "Open last picker",
         insert_at_line_start, "Insert at start of line",
         insert_at_line_end, "Insert at end of line",
@@ -480,6 +603,11 @@ impl MappableCommand {
         goto_last_accessed_file, "Goto last accessed file",
         goto_last_modified_file, "Goto last modified file",
         goto_last_modification, "Goto last modification",
+        goto_older_change, "Goto older change (changelist)",
+        goto_newer_change, "Goto newer change (changelist)",
+        save_selections, "Save selections (in register ^ or the one picked)",
+        restore_selections, "Restore saved selections",
+        add_saved_selections, "Add saved selections to the selections",
         goto_line, "Goto line",
         goto_last_line, "Goto last line",
         extend_to_last_line, "Extend to last line",
@@ -510,6 +638,11 @@ impl MappableCommand {
         extend_to_line_end, "Extend to line end",
         extend_to_line_end_newline, "Extend to line end",
         signature_help, "Show signature help",
+        inline_completion_accept, "Accept the inline completion",
+        inline_completion_dismiss, "Dismiss the inline completion",
+        inline_completion_trigger, "Request an inline completion",
+        inline_completion_next, "Show the next inline completion",
+        inline_completion_prev, "Show the previous inline completion",
         smart_tab, "Insert tab if all cursors have all whitespace to their left; otherwise, run a separate command.",
         insert_tab, "Insert tab char",
         insert_newline, "Insert newline char",
@@ -535,6 +668,7 @@ impl MappableCommand {
         yank_joined_to_primary_clipboard, "Join and yank selections to primary clipboard",
         yank_main_selection_to_primary_clipboard, "Yank main selection to primary clipboard",
         replace_with_yanked, "Replace with yanked text",
+        replace_selections_with_text, "Replace selections with typed text (repeat with .)",
         replace_selections_with_clipboard, "Replace selections by clipboard content",
         replace_selections_with_primary_clipboard, "Replace selections by primary clipboard",
         paste_after, "Paste after selection",
@@ -590,6 +724,10 @@ impl MappableCommand {
         vsplit_new, "Vertical right split scratch buffer",
         wclose, "Close window",
         wonly, "Close windows except current",
+        tab_new, "Open the current buffer in a new tab page",
+        tab_close, "Close the tab page (its windows)",
+        tab_next, "Show the next tab page",
+        tab_previous, "Show the previous tab page",
         select_register, "Select register",
         insert_register, "Insert register",
         copy_between_registers, "Copy between two registers",
@@ -613,8 +751,12 @@ impl MappableCommand {
         select_textobject_around_comment, "Select around comment (tree-sitter)",
         select_textobject_inside_test, "Select inside test (tree-sitter)",
         select_textobject_around_test, "Select around test (tree-sitter)",
+        select_textobject_inside_indentation, "Select inside indentation block",
+        select_textobject_around_indentation, "Select around indentation block",
         select_textobject_inside_entry, "Select inside data structure entry (tree-sitter)",
         select_textobject_around_entry, "Select around data structure entry (tree-sitter)",
+        select_textobject_inside_xml_element, "Select inside (X)HTML element (tree-sitter)",
+        select_textobject_around_xml_element, "Select around (X)HTML element (tree-sitter)",
         select_textobject_inside_paragraph, "Select inside paragraph",
         select_textobject_around_paragraph, "Select around paragraph",
         select_textobject_inside_closest_surrounding_pair, "Select inside closest surrounding pair (tree-sitter)",
@@ -643,7 +785,7 @@ impl MappableCommand {
         goto_prev_paragraph, "Goto previous paragraph",
         dap_launch, "Launch debug target",
         dap_restart, "Restart debugging session",
-        dap_toggle_breakpoint, "Toggle breakpoint",
+        dap_toggle_breakpoints, "Toggle breakpoints",
         dap_continue, "Continue program execution",
         dap_pause, "Pause program execution",
         dap_step_in, "Step in",
@@ -655,6 +797,7 @@ impl MappableCommand {
         dap_edit_log, "Edit breakpoint log message on current line",
         dap_switch_thread, "Switch current thread",
         dap_switch_stack_frame, "Switch stack frame",
+        dap_switch_session, "Switch debug session",
         dap_enable_exceptions, "Enable exception breakpoints",
         dap_disable_exceptions, "Disable exception breakpoints",
         shell_pipe, "Pipe selections through shell command",
@@ -674,11 +817,31 @@ impl MappableCommand {
         goto_next_tabstop, "Goto next snippet placeholder",
         goto_prev_tabstop, "Goto next snippet placeholder",
         blame_line, "Show blame for the current line",
+        blame_details, "Show commit details for the current line in a popup",
+        snippet_picker, "Open the snippet picker",
+        add_to_quicklist, "Add the current location to the quicklist",
+        quicklist_next, "Go to the next quicklist entry",
+        quicklist_prev, "Go to the previous quicklist entry",
+        quicklist_next_in_file, "Go to the next quicklist entry in this file",
+        quicklist_prev_in_file, "Go to the previous quicklist entry in this file",
+        quicklist_picker, "Open the quicklist picker",
+        add_to_location_list, "Add the current location to the location list of the window",
+        location_list_next, "Go to the next entry of the window's location list",
+        location_list_prev, "Go to the previous entry of the window's location list",
+        location_list_picker, "Open the location list of the window (like :lopen)",
+        undo_tree, "Show the undo tree: every revision of the buffer, branches included",
+        quickfix, "Show the quickfix panel with the focus (the last list it showed, or the quicklist), or hide it when it is open",
+        quickfix_focus, "Focus the quickfix panel (shows the quicklist in it when it is closed, like :copen)",
+        restore_change, "Restore the changes touched by the selections from the diff base (HEAD)",
         rotate_selections_first, "Make the first selection your primary one",
         rotate_selections_last, "Make the last selection your primary one",
-        fold, "Fold text objects",
-        unfold, "Unfold text objects",
-        toggle_fold, "Toggle fold for the text object at the primary cursor",
+        fold, "Fold the text object under the cursor (else the language server's folding range, else the indented block)",
+        unfold, "Open the folds at the cursor's line",
+        unfold_recursive, "Open the folds at the cursor's line and the folds inside them",
+        toggle_fold, "Open the fold at the cursor's line, or fold there",
+        fold_all, "Fold every text object of the document (else every folding range, else every indented block)",
+        unfold_all, "Unfold everything",
+        fold_indent, "Fold the block of more indented lines the cursor is in",
     );
 }
 
@@ -1053,27 +1216,19 @@ fn goto_previous_buffer(cx: &mut Context) {
 
 fn goto_buffer(editor: &mut Editor, direction: Direction, count: usize) {
     let current = view!(editor).doc;
-
-    let id = match direction {
-        Direction::Forward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.cycle().skip_while(|id| *id != &current).nth(count)
-        }
-        Direction::Backward => {
-            let iter = editor.documents.keys();
-            // skip 'count' times past current buffer
-            iter.rev()
-                .cycle()
-                .skip_while(|id| *id != &current)
-                .nth(count)
-        }
-    }
-    .unwrap();
-
-    let id = *id;
-
-    editor.switch(id, Action::Replace);
+    // The buffers of the bufferline: the tab page's with `[editor.bufferline] scope = "tab"`.
+    let ids: Vec<DocumentId> = editor.bufferline_documents().map(|doc| doc.id()).collect();
+    let Some(position) = ids.iter().position(|id| *id == current) else {
+        return;
+    };
+    // Going around the buffers whole times changes nothing: a huge count (`99999999gn`)
+    // would otherwise walk the cycle that many times.
+    let count = count % ids.len();
+    let index = match direction {
+        Direction::Forward => (position + count) % ids.len(),
+        Direction::Backward => (position + ids.len() - count) % ids.len(),
+    };
+    editor.switch(ids[index], Action::Replace);
 }
 
 fn extend_to_line_start(cx: &mut Context) {
@@ -1345,20 +1500,52 @@ where
     doc.set_selection(view.id, selection);
 }
 
+/// A word motion: by sub-words instead with `[editor] subword-motions` (`w` stops at
+/// `Http` and `Response` in `parseHttpResponse`, at `max` and `width` in `max_width`).
+type WordMotion = fn(RopeSlice, &TextAnnotations, Range, usize) -> Range;
+
+fn word_motion(cx: &Context, word: WordMotion, sub_word: WordMotion) -> WordMotion {
+    if cx.editor.config().subword_motions {
+        sub_word
+    } else {
+        word
+    }
+}
+
 fn move_next_word_start(cx: &mut Context) {
-    move_word_impl(cx, movement::move_next_word_start)
+    let motion = word_motion(
+        cx,
+        movement::move_next_word_start,
+        movement::move_next_sub_word_start,
+    );
+    move_word_impl(cx, motion)
 }
 
 fn move_prev_word_start(cx: &mut Context) {
-    move_word_impl(cx, movement::move_prev_word_start)
+    let motion = word_motion(
+        cx,
+        movement::move_prev_word_start,
+        movement::move_prev_sub_word_start,
+    );
+    move_word_impl(cx, motion)
 }
 
 fn move_prev_word_end(cx: &mut Context) {
-    move_word_impl(cx, movement::move_prev_word_end)
+    let motion = word_motion(
+        cx,
+        movement::move_prev_word_end,
+        movement::move_prev_sub_word_end,
+    );
+    move_word_impl(cx, motion)
 }
 
 fn move_next_word_end(cx: &mut Context) {
-    move_word_impl(cx, movement::move_next_word_end)
+    let motion = word_motion(
+        cx,
+        movement::move_next_word_end,
+        movement::move_next_sub_word_end,
+    );
+    move_word_impl(cx, motion)
 }
 
 fn move_next_long_word_start(cx: &mut Context) {
@@ -1642,8 +1829,14 @@ fn goto_file_impl(cx: &mut Context, action: Action) {
             continue;
         }
 
-        let path = path::expand(&sel);
-        let path = &rel_path.join(path);
+        // A `$` or `~` can be part of a file name (`posts.$slug.tsx`), so an existing literal path
+        // wins over its expansion.
+        let literal = rel_path.join(&sel);
+        let path = &if literal.exists() {
+            literal
+        } else {
+            rel_path.join(path::expand(&sel))
+        };
         if path.is_dir() {
             let picker = ui::file_picker(cx.editor, path.into());
             cx.push_layer(Box::new(overlaid(
@@ -1755,19 +1948,39 @@ where
 }
 
 fn extend_next_word_start(cx: &mut Context) {
-    extend_word_impl(cx, movement::move_next_word_start)
+    let motion = word_motion(
+        cx,
+        movement::move_next_word_start,
+        movement::move_next_sub_word_start,
+    );
+    extend_word_impl(cx, motion)
 }
 
 fn extend_prev_word_start(cx: &mut Context) {
-    extend_word_impl(cx, movement::move_prev_word_start)
+    let motion = word_motion(
+        cx,
+        movement::move_prev_word_start,
+        movement::move_prev_sub_word_start,
+    );
+    extend_word_impl(cx, motion)
 }
 
 fn extend_next_word_end(cx: &mut Context) {
-    extend_word_impl(cx, movement::move_next_word_end)
+    let motion = word_motion(
+        cx,
+        movement::move_next_word_end,
+        movement::move_next_sub_word_end,
+    );
+    extend_word_impl(cx, motion)
 }
 
 fn extend_prev_word_end(cx: &mut Context) {
-    extend_word_impl(cx, movement::move_prev_word_end)
+    let motion = word_motion(
+        cx,
+        movement::move_prev_word_end,
+        movement::move_prev_sub_word_end,
+    );
+    extend_word_impl(cx, motion)
 }
 
 fn extend_next_long_word_start(cx: &mut Context) {
@@ -1994,6 +2207,42 @@ fn repeat_last_motion(cx: &mut Context) {
     cx.editor.repeat_last_motion(cx.count())
 }
 
+/// The name of [`repeat_last_insert`], which the editor view runs itself for a key.
+pub const REPEAT_LAST_INSERT: &str = "repeat_last_insert";
+
+/// `.`: the command that entered insert mode last, and what was typed there, again. From a
+/// key the editor view replays it at once; from elsewhere (the command palette) it does once
+/// the command returned, and what a key's handling does after its command is done here.
+fn repeat_last_insert(cx: &mut Context) {
+    let count = cx.count();
+    cx.callback.push(Box::new(move |compositor, cx| {
+        let Some(view) = compositor.find::<ui::EditorView>() else {
+            return;
+        };
+        let mut cxt = Context {
+            editor: cx.editor,
+            count: None,
+            register: None,
+            callback: Vec::new(),
+            on_next_key_callback: None,
+            jobs: cx.jobs,
+            plugin_manager: cx.plugin_manager.clone(),
+        };
+        view.repeat_last_insert(&mut cxt, count);
+        let callbacks = std::mem::take(&mut cxt.callback);
+        let config = cxt.editor.config();
+        let mode = cxt.editor.mode();
+        let (view, doc) = current!(cxt.editor);
+        view.ensure_cursor_in_view(doc, config.scrolloff);
+        if mode != Mode::Insert {
+            doc.append_changes_to_history(view);
+        }
+        for callback in callbacks {
+            callback(compositor, cx);
+        }
+    }));
+}
+
 fn replace(cx: &mut Context) {
     let mut buf = [0u8; 4]; // To hold utf8 encoded char.
 
@@ -2180,7 +2429,7 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
             head = char_idx_at_visual_offset(
                 doc_text,
                 view_offset.anchor,
-                (view_offset.vertical_offset + height - scrolloff - 1) as isize,
+                (view_offset.vertical_offset + height.saturating_sub(scrolloff + 1)) as isize,
                 0,
                 &text_fmt,
                 &annotations,
@@ -2207,52 +2456,77 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
     doc.set_selection(view.id, sel);
 }
 
-fn page_up(cx: &mut Context) {
+/// Runs a scroll command, then lets the view glide from where it was to where the command
+/// put it, with `[editor.smooth-scroll]` enabled (only the drawing is animated).
+fn smoothly(cx: &mut Context, scroll: impl FnOnce(&mut Context)) {
     let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc);
-    scroll(cx, offset, Direction::Backward, false);
+    let (view_id, from) = (view.id, doc.view_offset(view.id));
+    scroll(cx);
+    cx.editor.animate_scroll(view_id, from);
+}
+
+fn page_up(cx: &mut Context) {
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc);
+        scroll(cx, offset, Direction::Backward, false);
+    });
 }
 
 fn page_down(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc);
-    scroll(cx, offset, Direction::Forward, false);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc);
+        scroll(cx, offset, Direction::Forward, false);
+    });
 }
 
 fn half_page_up(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc) / 2;
-    scroll(cx, offset, Direction::Backward, false);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc) / 2;
+        scroll(cx, offset, Direction::Backward, false);
+    });
 }
 
 fn half_page_down(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc) / 2;
-    scroll(cx, offset, Direction::Forward, false);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc) / 2;
+        scroll(cx, offset, Direction::Forward, false);
+    });
 }
 
 fn page_cursor_up(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc);
-    scroll(cx, offset, Direction::Backward, true);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc);
+        scroll(cx, offset, Direction::Backward, true);
+    });
 }
 
 fn page_cursor_down(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc);
-    scroll(cx, offset, Direction::Forward, true);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc);
+        scroll(cx, offset, Direction::Forward, true);
+    });
 }
 
 fn page_cursor_half_up(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc) / 2;
-    scroll(cx, offset, Direction::Backward, true);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc) / 2;
+        scroll(cx, offset, Direction::Backward, true);
+    });
 }
 
 fn page_cursor_half_down(cx: &mut Context) {
-    let (view, doc) = current_ref!(cx.editor);
-    let offset = view.inner_height(doc) / 2;
-    scroll(cx, offset, Direction::Forward, true);
+    smoothly(cx, |cx| {
+        let (view, doc) = current_ref!(cx.editor);
+        let offset = view.inner_height(doc) / 2;
+        scroll(cx, offset, Direction::Forward, true);
+    });
 }
 
 #[allow(deprecated)]
@@ -2268,7 +2542,9 @@ fn copy_selection_on_line(cx: &mut Context, direction: Direction) {
     let (view, doc) = current!(cx.editor);
     let text = doc.text().slice(..);
     let selection = doc.selection(view.id);
-    let mut ranges = SmallVec::with_capacity(selection.ranges().len() * (count + 1));
+    // Each copy lands on a different line, so the line count bounds the copies.
+    let copies = count.min(text.len_lines());
+    let mut ranges = SmallVec::with_capacity(selection.ranges().len() * (copies + 1));
     ranges.extend_from_slice(selection.ranges());
     let mut primary_index = 0;
     for range in selection.iter() {
@@ -2588,7 +2864,17 @@ fn search_next_or_prev_impl(cx: &mut Context, movement: Movement, direction: Dir
             )
             .build(&query)
         {
-            for _ in 0..count {
+            let primary = |editor: &Editor| {
+                let (view, doc) = current_ref!(editor);
+                doc.selection(view.id).primary()
+            };
+            // A count can be up to 100 million: stop once a step stops moving (no more
+            // matches) and skip whole laps once wrapping around comes back to the
+            // first match, instead of running one search per step.
+            let mut first = None;
+            let mut step = 0;
+            while step < count {
+                let before = primary(cx.editor);
                 search_impl(
                     cx.editor,
                     &regex,
@@ -2598,6 +2884,19 @@ fn search_next_or_prev_impl(cx: &mut Context, movement: Movement, direction: Dir
                     wrap_around,
                     true,
                 );
+                step += 1;
+                let after = primary(cx.editor);
+                if after == before {
+                    break;
+                }
+                match first {
+                    None => first = Some((after, step)),
+                    Some((first_range, first_step)) if after == first_range => {
+                        let lap = step - first_step;
+                        step += (count - step) / lap * lap;
+                    }
+                    Some(_) => {}
+                }
             }
         } else {
             let error = format!("Invalid regex: {}", query);
@@ -2736,13 +3035,31 @@ fn global_search(cx: &mut Context) {
         path: PathBuf,
         /// 0 indexed lines
         line_num: usize,
+        /// Start of the match, in chars from the start of the line. Chars, not bytes: a
+        /// file that isn't UTF-8 is searched as converted (lossily) to UTF-8, but opened in
+        /// its own encoding, where the same text takes a different number of bytes.
+        match_start: usize,
+        /// End of the match, in chars from the start of the line
+        match_end: usize,
+        /// The open buffer (and its version) the match was found in; `None` when the
+        /// file was searched on disk.
+        searched: Option<(DocumentId, i32)>,
     }
 
     impl FileResult {
-        fn new(path: &Path, line_num: usize) -> Self {
+        fn new(
+            path: &Path,
+            line_num: usize,
+            match_start: usize,
+            match_end: usize,
+            searched: Option<(DocumentId, i32)>,
+        ) -> Self {
             Self {
                 path: path.to_path_buf(),
                 line_num,
+                match_start,
+                match_end,
+                searched,
             }
         }
     }
@@ -2759,6 +3076,8 @@ fn global_search(cx: &mut Context) {
         file_picker_config: config.file_picker.clone(),
         style: PathStyleConfig::new(&cx.editor.theme),
     };
+    // Kept for the replace action; `config` moves into the picker.
+    let smart_case = config.smart_case;
 
     let columns = [
         PickerColumn::new("path", |item: &FileResult, config: &GlobalSearchConfig| {
@@ -2784,7 +3103,13 @@ fn global_search(cx: &mut Context) {
 
         let documents: Vec<_> = editor
             .documents()
-            .map(|doc| (doc.path().map(ToOwned::to_owned), doc.text().to_owned()))
+            .map(|doc| {
+                (
+                    doc.path().map(ToOwned::to_owned),
+                    doc.text().to_owned(),
+                    (doc.id(), doc.version()),
+                )
+            })
             .collect();
 
         let matcher = match RegexMatcherBuilder::new()
@@ -2842,21 +3167,34 @@ fn global_search(cx: &mut Context) {
                             return WalkState::Continue;
                         }
 
-                        let mut stop = false;
-                        let sink = sinks::Lossy(|line_num, _line_content| {
-                            stop = injector
-                                .push(FileResult::new(entry.path(), line_num as usize - 1))
-                                .is_err();
-
-                            Ok(!stop)
-                        });
-                        let doc = documents.iter().find(|&(doc_path, _)| {
+                        let doc = documents.iter().find(|&(doc_path, _, _)| {
                             doc_path
                                 .as_ref()
                                 .is_some_and(|doc_path| doc_path == entry.path())
                         });
+                        let searched = doc.map(|&(_, _, searched)| searched);
 
-                        let result = if let Some((_, doc)) = doc {
+                        let mut stop = false;
+                        let sink = sinks::Lossy(|line_num, line_content| {
+                            let Some(match_range) = matcher
+                                .find(line_content.as_bytes())
+                                .map_err(|err| std::io::Error::other(err.to_string()))?
+                            else {
+                                return Ok(true);
+                            };
+                            stop = injector
+                                .push(FileResult::new(
+                                    entry.path(),
+                                    line_num as usize - 1,
+                                    chars_before(line_content, match_range.start()),
+                                    chars_before(line_content, match_range.end()),
+                                    searched,
+                                ))
+                                .is_err();
+
+                            Ok(!stop)
+                        });
+                        let result = if let Some((_, doc, _)) = doc {
                             // there is already a buffer for this file
                             // search the buffer instead of the file because it's faster
                             // and captures new edits without requiring a save
@@ -2899,7 +3237,15 @@ fn global_search(cx: &mut Context) {
         1, // contents
         [],
         config,
-        move |cx, FileResult { path, line_num, .. }, action| {
+        move |cx,
+              FileResult {
+                  path,
+                  line_num,
+                  match_start,
+                  match_end,
+                  ..
+              },
+              action| {
             let doc = match cx.editor.open(path, action) {
                 Ok(id) => doc_mut!(cx.editor, &id),
                 Err(e) => {
@@ -2918,10 +3264,18 @@ fn global_search(cx: &mut Context) {
                 );
                 return;
             }
-            let start = text.line_to_char(line_num);
-            let end = text.line_to_char((line_num + 1).min(text.len_lines()));
+            let Some(selection) = selection_for_global_search_match(
+                text.slice(..),
+                line_num,
+                *match_start,
+                *match_end,
+            ) else {
+                cx.editor
+                    .set_error("The match you jumped to does not exist anymore.");
+                return;
+            };
 
-            doc.set_selection(view.id, Selection::single(start, end));
+            doc.set_selection(view.id, selection);
             if action.align_view(view, doc.id()) {
                 align_view(doc, view, Align::Center);
             }
@@ -2930,87 +3284,420 @@ fn global_search(cx: &mut Context) {
     .with_preview(|_editor, FileResult { path, line_num, .. }| {
         Some((path.as_path().into(), Some((*line_num, *line_num))))
     })
+    .with_replace(move |cx, query, replacement, scope| {
+        let items = match scope {
+            ui::picker::ReplaceScope::Selected(item) => vec![item],
+            ui::picker::ReplaceScope::All(items) => items,
+        };
+        let mut targets: std::collections::BTreeMap<PathBuf, ReplaceTarget> = Default::default();
+        for item in items {
+            let target = targets
+                .entry(item.path.clone())
+                .or_insert_with(|| ReplaceTarget {
+                    lines: Default::default(),
+                    searched: Some(item.searched),
+                });
+            target.lines.insert(item.line_num);
+            if target.searched != Some(item.searched) {
+                // Results of two searches: the line numbers can't be trusted.
+                target.searched = None;
+            }
+        }
+        global_replace(cx, smart_case, query, replacement, targets);
+    })
     .with_history_register(Some(reg))
     .with_dynamic_query(get_files, Some(275))
     .with_title("Global Search");
 
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+    // Re-run the search when files change while the picker is open.
+    let watch = crate::fs_watch::FsWatch::workspace(&helix_stdx::env::current_working_dir());
+    let picker = picker.with_live_refresh(
+        move |_editor| watch.as_ref().map_or(0, |watch| watch.generation()),
+        None,
+        |item| format!("{}:{}", item.path.display(), item.line_num),
+    );
+
+    crate::ui::quickfix::show_from_command(cx, picker);
 }
 
-/// Local grep search in buffer
-fn local_search_grep(cx: &mut Context) {
-    #[derive(Debug)]
-    struct FileResult {
-        path: PathBuf,
-        line_num: usize,
-        line_content: String,
-    }
+/// Replaces the matches in one line (without its line ending); `None`
+/// when nothing matches. Also returns the number of matches.
+fn replace_in_line(
+    matcher: &grep_regex::RegexMatcher,
+    line: &str,
+    replacement: &str,
+) -> Option<(String, usize)> {
+    let (replaced, count) = replace_in_line_bytes(matcher, line.as_bytes(), replacement)?;
+    String::from_utf8(replaced)
+        .ok()
+        .map(|replaced| (replaced, count))
+}
 
-    impl FileResult {
-        fn new(path: &Path, line_num: usize, line_content: String) -> Self {
-            Self {
-                path: path.to_path_buf(),
-                line_num,
-                line_content,
+/// [`replace_in_line`] for a line of a file on disk, which needn't be UTF-8.
+fn replace_in_line_bytes(
+    matcher: &grep_regex::RegexMatcher,
+    haystack: &[u8],
+    replacement: &str,
+) -> Option<(Vec<u8>, usize)> {
+    use grep_matcher::{Captures as _, Matcher as _};
+    let mut count = 0;
+    matcher
+        .find_iter(haystack, |_| {
+            count += 1;
+            true
+        })
+        .ok()?;
+    if count == 0 {
+        return None;
+    }
+    let mut captures = matcher.new_captures().ok()?;
+    let mut dst = Vec::with_capacity(haystack.len());
+    matcher
+        .replace_with_captures(haystack, &mut captures, &mut dst, |caps, dst| {
+            caps.interpolate(
+                |name| matcher.capture_index(name),
+                haystack,
+                replacement.as_bytes(),
+                dst,
+            );
+            true
+        })
+        .ok()?;
+    Some((dst, count))
+}
+
+/// Whether the line numbers found by a global search still point at the lines they were
+/// found on. `open` is the file's buffer, if open: its id, version and whether it is modified.
+fn replace_target_is_fresh(
+    open: Option<(DocumentId, i32, bool)>,
+    searched: Option<Option<(DocumentId, i32)>>,
+) -> bool {
+    match (open, searched) {
+        // Searched in this buffer, and it hasn't changed since.
+        (Some((id, version, _)), Some(Some(searched))) => searched == (id, version),
+        // Searched on disk, and the buffer still holds what is on disk.
+        (Some((_, _, modified)), Some(None)) => !modified,
+        // Searched on disk and still not open.
+        (None, Some(None)) => true,
+        // Searched in a buffer that has since been closed (maybe without saving its
+        // edits), or the results disagree.
+        (None, Some(Some(_))) | (_, None) => false,
+    }
+}
+
+/// The lines of one file a global replace changes.
+struct ReplaceTarget {
+    /// 0-indexed lines with a match.
+    lines: std::collections::BTreeSet<usize>,
+    /// Where the lines were found: `Some(Some((buffer, version)))` in an open buffer,
+    /// `Some(None)` on disk, `None` when the results disagree.
+    searched: Option<Option<(DocumentId, i32)>>,
+}
+
+/// Replaces matches of the global search `query` with `replacement` (regex
+/// captures such as `$1` and `${name}` expand; `$$` is a literal dollar) on
+/// the given 0-indexed lines of each file. Open buffers, including unsaved
+/// edits, are changed in place as one undo step each; other files are
+/// rewritten on disk by a background job, which reports the result when done.
+/// A file whose text changed since it was searched (the line numbers would
+/// point at other lines) is left alone and reported.
+fn global_replace(
+    cx: &mut compositor::Context,
+    smart_case: bool,
+    query: &str,
+    replacement: &str,
+    targets: std::collections::BTreeMap<PathBuf, ReplaceTarget>,
+) {
+    let matcher = match RegexMatcherBuilder::new()
+        .case_smart(smart_case)
+        .build(query)
+    {
+        Ok(matcher) => matcher,
+        Err(err) => {
+            cx.editor
+                .set_error(format!("Failed to compile regex: {err}"));
+            return;
+        }
+    };
+
+    let view_id = view!(cx.editor).id;
+    let mut total = 0usize;
+    let mut changed_files = 0usize;
+    let mut stale_files = 0usize;
+    let mut disk_targets = Vec::new();
+
+    for (path, ReplaceTarget { lines, searched }) in targets {
+        let open = cx
+            .editor
+            .document_by_path(&path)
+            .map(|doc| (doc.id(), doc.version(), doc.is_modified()));
+        if !replace_target_is_fresh(open, searched) {
+            stale_files += 1;
+            continue;
+        }
+        let Some((doc_id, _, _)) = open else {
+            disk_targets.push((path, lines));
+            continue;
+        };
+        // Open buffer: edit it, so unsaved changes are kept and it is undoable.
+        let doc = doc_mut!(cx.editor, &doc_id);
+        doc.ensure_view_init(view_id);
+        let text = doc.text().clone();
+        let slice = text.slice(..);
+        let mut changes = Vec::new();
+        let mut file_matches = 0;
+        for &line in &lines {
+            if line >= text.len_lines() {
+                continue;
+            }
+            let start = text.line_to_char(line);
+            let end = helix_core::line_ending::line_end_char_index(&slice, line);
+            let body: String = text.slice(start..end).into();
+            if let Some((replaced, n)) = replace_in_line(&matcher, &body, replacement) {
+                file_matches += n;
+                if replaced != body {
+                    changes.push((start, end, Some(replaced.into())));
+                }
             }
         }
+        if changes.is_empty() {
+            continue;
+        }
+        let transaction = Transaction::change(doc.text(), changes.into_iter());
+        doc.apply(&transaction, view_id);
+        // (jumps keep their revision: mapped to the new text when used)
+        doc.append_changes_to_history(view_mut!(cx.editor, view_id));
+        total += file_matches;
+        changed_files += 1;
+    }
+
+    let stale = (stale_files > 0).then(|| {
+        format!("{stale_files} file(s) changed since the search and were skipped, replace again")
+    });
+    if disk_targets.is_empty() {
+        report_global_replace(cx.editor, total, changed_files, stale);
+        return;
+    }
+
+    // Files that are not open are read and written off the UI thread.
+    let replacement = replacement.to_string();
+    cx.jobs.callback(async move {
+        let (disk_total, disk_files, failure) = tokio::task::spawn_blocking(move || {
+            let mut total = 0usize;
+            let mut changed_files = 0usize;
+            let mut failure = None;
+            for (path, lines) in disk_targets {
+                // Bytes, not a `String`: files that aren't UTF-8 (Latin-1, say) are
+                // replaced in too, and the rest of their bytes are kept as they are.
+                let content = match std::fs::read(&path) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        failure.get_or_insert_with(|| format!("{}: {err}", path.display()));
+                        continue;
+                    }
+                };
+                let mut out = Vec::with_capacity(content.len());
+                let mut file_matches = 0;
+                for (index, raw) in content.split_inclusive(|&byte| byte == b'\n').enumerate() {
+                    if lines.contains(&index) {
+                        let (body, eol): (&[u8], &[u8]) = match raw.strip_suffix(b"\r\n") {
+                            Some(body) => (body, b"\r\n"),
+                            None => match raw.strip_suffix(b"\n") {
+                                Some(body) => (body, b"\n"),
+                                None => (raw, b""),
+                            },
+                        };
+                        if let Some((replaced, n)) =
+                            replace_in_line_bytes(&matcher, body, &replacement)
+                        {
+                            file_matches += n;
+                            out.extend_from_slice(&replaced);
+                            out.extend_from_slice(eol);
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(raw);
+                }
+                if out == content {
+                    continue;
+                }
+                if let Err(err) = std::fs::write(&path, out) {
+                    // Stop on the first write error; earlier files stay replaced.
+                    failure.get_or_insert_with(|| format!("{}: {err}", path.display()));
+                    break;
+                }
+                total += file_matches;
+                changed_files += 1;
+            }
+            (total, changed_files, failure)
+        })
+        .await?;
+        let failure = match (failure, stale) {
+            (Some(failure), Some(stale)) => Some(format!("{failure}; {stale}")),
+            (failure, stale) => failure.or(stale),
+        };
+        let call: job::Callback = job::Callback::Editor(Box::new(move |editor: &mut Editor| {
+            report_global_replace(
+                editor,
+                total + disk_total,
+                changed_files + disk_files,
+                failure,
+            )
+        }));
+        Ok(call)
+    });
+}
+
+fn report_global_replace(
+    editor: &mut Editor,
+    total: usize,
+    changed_files: usize,
+    failure: Option<String>,
+) {
+    if let Some(failure) = failure {
+        editor.set_error(format!(
+            "Replaced {total} in {changed_files} file(s); failed: {failure}"
+        ));
+    } else if total == 0 {
+        editor.set_status("Nothing to replace");
+    } else {
+        editor.set_status(format!(
+            "Replaced {total} match{} in {changed_files} file{}",
+            if total == 1 { "" } else { "es" },
+            if changed_files == 1 { "" } else { "s" },
+        ));
+    }
+}
+
+/// The selection of the match a global search result stands for: the matched text rather than
+/// the whole line, so the match can be changed right after the file is opened.
+fn selection_for_global_search_match(
+    text: RopeSlice,
+    line_start: usize,
+    match_start: usize,
+    match_end: usize,
+) -> Option<Selection> {
+    if line_start >= text.len_lines() || match_start > match_end {
+        return None;
+    }
+
+    let line_start_char = text.line_to_char(line_start);
+    let start = line_start_char + match_start;
+    let end = line_start_char + match_end;
+    if end > text.len_chars() {
+        return None;
+    }
+
+    Some(Selection::single(start, end))
+}
+
+/// The number of chars in `line` before byte `byte`.
+fn chars_before(line: &str, byte: usize) -> usize {
+    line.get(..byte)
+        .map_or_else(|| line.chars().count(), |before| before.chars().count())
+}
+
+/// A line of the current buffer found by the buffer search pickers.
+#[derive(Debug)]
+struct BufferSearchLine {
+    doc_id: DocumentId,
+    line_num: usize,
+}
+
+/// The "line" column of the buffer search pickers: the 1-based line number, padded.
+fn buffer_search_line_number_cell(line_num: usize, number_style: Style) -> Cell<'static> {
+    let line_num = (line_num + 1).to_string();
+    // files can never contain more than 99_999_999 lines
+    // thus using maximum line length to be 8 for this formatter is valid
+    let max_line_num_length: usize = 8;
+    // whitespace padding to align results after the line number
+    let padding = " ".repeat(max_line_num_length.saturating_sub(line_num.len()));
+    Cell::from(Spans::from(vec![
+        Span::styled(line_num, number_style),
+        Span::raw(padding),
+    ]))
+}
+
+/// Selects `line_num` of the buffer a buffer search picker searched.
+fn buffer_search_jump(
+    cx: &mut compositor::Context,
+    doc_id: DocumentId,
+    line_num: usize,
+    action: Action,
+) {
+    if !cx.editor.documents.contains_key(&doc_id) {
+        cx.editor.set_error("The searched buffer has been closed");
+        return;
+    }
+    cx.editor.switch(doc_id, action);
+    let (view, doc) = current!(cx.editor);
+    let text = doc.text();
+    if line_num >= text.len_lines() {
+        cx.editor.set_error(
+            "The line you jumped to does not exist anymore because the file has changed.",
+        );
+        return;
+    }
+    let start = text.line_to_char(line_num);
+    let end = text.line_to_char((line_num + 1).min(text.len_lines()));
+
+    doc.set_selection(view.id, Selection::single(start, end));
+    if action.align_view(view, doc.id()) {
+        align_view(doc, view, Align::Center);
+    }
+}
+
+/// The preview of a buffer search result: the buffer itself, at the line.
+fn buffer_search_preview(
+    editor: &Editor,
+    doc_id: DocumentId,
+    line_num: usize,
+) -> Option<ui::picker::FileLocation<'static>> {
+    editor
+        .documents
+        .contains_key(&doc_id)
+        .then_some((ui::picker::PathOrId::Id(doc_id), Some((line_num, line_num))))
+}
+
+/// Local grep search in buffer.
+///
+/// Searches the text of the current buffer (including unsaved edits, and buffers without a
+/// file), not the working directory. Each query matches against a snapshot of the buffer taken
+/// when the query runs; the search itself runs on a blocking thread.
+fn local_search_grep(cx: &mut Context) {
+    #[derive(Debug)]
+    struct GrepResult {
+        line: BufferSearchLine,
+        line_content: String,
     }
 
     struct LocalSearchConfig {
         smart_case: bool,
-        file_picker_config: helix_view::editor::FilePickerConfig,
         number_style: Style,
     }
 
     let editor_config = cx.editor.config();
     let config = LocalSearchConfig {
         smart_case: editor_config.search.smart_case,
-        file_picker_config: editor_config.file_picker.clone(),
         number_style: cx.editor.theme.get("constant.numeric.integer"),
     };
 
     let columns = [
-        PickerColumn::new("line", |item: &FileResult, config: &LocalSearchConfig| {
-            let line_num = (item.line_num + 1).to_string();
-            // files can never contain more than 99_999_999 lines
-            // thus using maximum line length to be 8 for this formatter is valid
-            let max_line_num_length = 8;
-            // whitespace padding to align results after the line number
-            let padding_length = max_line_num_length - line_num.len();
-            let padding = " ".repeat(padding_length);
-            // create column value to be displayed in the picker
-            Cell::from(Spans::from(vec![
-                Span::styled(line_num, config.number_style),
-                Span::raw(padding),
-            ]))
+        PickerColumn::new("line", |item: &GrepResult, config: &LocalSearchConfig| {
+            buffer_search_line_number_cell(item.line.line_num, config.number_style)
         }),
-        PickerColumn::new("", |item: &FileResult, _config: &LocalSearchConfig| {
-            // extract line content to be displayed in the picker
-            // create column value to be displayed in the picker
+        PickerColumn::new("", |item: &GrepResult, _config: &LocalSearchConfig| {
             Cell::from(Spans::from(vec![Span::raw(&item.line_content)]))
         }),
     ];
 
-    let get_files = |query: &str,
+    let get_lines = |query: &str,
                      editor: &mut Editor,
                      config: std::sync::Arc<LocalSearchConfig>,
                      injector: &ui::picker::Injector<_, _>| {
         if query.is_empty() {
             return async { Ok(()) }.boxed();
         }
-
-        let search_root = helix_stdx::env::current_working_dir();
-        if !search_root.exists() {
-            return async { Err(anyhow::anyhow!("Current working directory does not exist")) }
-                .boxed();
-        }
-
-        // Only read the current document (not other documents opened in the buffer)
-        let doc = doc!(editor);
-        let documents = vec![(doc.path().map(|p| p.to_path_buf()), doc.text().to_owned())];
 
         let matcher = match RegexMatcherBuilder::new()
             .case_smart(config.smart_case)
@@ -3022,115 +3709,54 @@ fn local_search_grep(cx: &mut Context) {
                 matcher
             }
             Err(err) => {
-                log::info!("Failed to compile search pattern in global search: {}", err);
+                log::info!("Failed to compile search pattern in buffer search: {}", err);
                 return async { Err(anyhow::anyhow!("Failed to compile regex")) }.boxed();
             }
         };
 
-        let dedup_symlinks = config.file_picker_config.deduplicate_links;
-        let absolute_root = search_root
-            .canonicalize()
-            .unwrap_or_else(|_| search_root.clone());
+        // Only the current document is searched. Cloning a rope is cheap.
+        let doc = doc!(editor);
+        let doc_id = doc.id();
+        let text = doc.text().clone();
 
         let injector = injector.clone();
         async move {
-            let searcher = SearcherBuilder::new()
-                .binary_detection(BinaryDetection::quit(b'\x00'))
-                .build();
-            WalkBuilder::new(search_root)
-                .hidden(config.file_picker_config.hidden)
-                .parents(config.file_picker_config.parents)
-                .ignore(config.file_picker_config.ignore)
-                .follow_links(config.file_picker_config.follow_symlinks)
-                .git_ignore(config.file_picker_config.git_ignore)
-                .git_global(config.file_picker_config.git_global)
-                .git_exclude(config.file_picker_config.git_exclude)
-                .max_depth(config.file_picker_config.max_depth)
-                .filter_entry(move |entry| {
-                    filter_picker_entry(entry, &absolute_root, dedup_symlinks)
-                })
-                .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
-                .add_custom_ignore_filename(".helix/ignore")
-                .build_parallel()
-                .run(|| {
-                    let mut searcher = searcher.clone();
-                    let matcher = matcher.clone();
-                    let injector = injector.clone();
-                    let documents = &documents;
-                    Box::new(move |entry: Result<DirEntry, ignore::Error>| -> WalkState {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(_) => return WalkState::Continue,
-                        };
+            tokio::task::spawn_blocking(move || {
+                // Maximum line length of the content displayed within the result picker.
+                // TODO: Expose this setting to the user so they can control it.
+                const RESULT_LINE_LENGTH: usize = 80;
 
-                        match entry.file_type() {
-                            Some(entry) if entry.is_file() => {}
-                            // skip everything else
-                            _ => return WalkState::Continue,
-                        };
-
-                        let mut stop = false;
-
-                        // Maximum line length of the content displayed within the result picker.
-                        // User should be allowed to control this to accomodate their monitor width.
-                        // TODO: Expose this setting to the user so they can control it.
-                        let local_search_result_line_length = 80;
-
-                        let sink = sinks::Lossy(|line_num, line_content| {
-                            stop = injector
-                                .push(FileResult::new(
-                                    entry.path(),
-                                    line_num as usize - 1,
-                                    line_content[0..std::cmp::min(
-                                        local_search_result_line_length,
-                                        line_content.len(),
-                                    )]
-                                        .to_string(),
-                                ))
-                                .is_err();
-
-                            Ok(!stop)
-                        });
-                        let doc = documents.iter().find(|&(doc_path, _)| {
-                            doc_path
-                                .as_ref()
-                                .is_some_and(|doc_path| doc_path == entry.path())
-                        });
-
-                        // search in current document
-                        let result = if let Some((_, doc)) = doc {
-                            // there is already a buffer for this file
-                            // search the buffer instead of the file because it's faster
-                            // and captures new edits without requiring a save
-                            if searcher.multi_line_with_matcher(&matcher) {
-                                // in this case a continuous buffer is required
-                                // convert the rope to a string
-                                let text = doc.to_string();
-                                searcher.search_slice(&matcher, text.as_bytes(), sink)
-                            } else {
-                                searcher.search_reader(
-                                    &matcher,
-                                    RopeReader::new(doc.slice(..)),
-                                    sink,
-                                )
-                            }
-                        } else {
-                            // Note: This is a hack!
-                            // We ignore all other files.
-                            // We only search an empty string (to satisfy rust's return type).
-                            searcher.search_slice(&matcher, "".to_owned().as_bytes(), sink)
-                        };
-
-                        if let Err(err) = result {
-                            log::error!("Local search error: {}, {}", entry.path().display(), err);
-                        }
-                        if stop {
-                            WalkState::Quit
-                        } else {
-                            WalkState::Continue
-                        }
-                    })
+                let mut searcher = SearcherBuilder::new()
+                    .binary_detection(BinaryDetection::none())
+                    .build();
+                let sink = sinks::Lossy(|line_num, line_content: &str| {
+                    let line_content = line_content.trim_end_matches(['\r', '\n']);
+                    // Cut on a char boundary: the line may hold multibyte text.
+                    let shown = match line_content.char_indices().nth(RESULT_LINE_LENGTH) {
+                        Some((end, _)) => &line_content[..end],
+                        None => line_content,
+                    };
+                    let pushed = injector.push(GrepResult {
+                        line: BufferSearchLine {
+                            doc_id,
+                            line_num: line_num as usize - 1,
+                        },
+                        line_content: shown.to_string(),
+                    });
+                    Ok(pushed.is_ok())
                 });
+                let result = if searcher.multi_line_with_matcher(&matcher) {
+                    // in this case a continuous buffer is required
+                    let text = text.to_string();
+                    searcher.search_slice(&matcher, text.as_bytes(), sink)
+                } else {
+                    searcher.search_reader(&matcher, RopeReader::new(text.slice(..)), sink)
+                };
+                if let Err(err) = result {
+                    log::error!("Buffer search error: {err}");
+                }
+            })
+            .await?;
             Ok(())
         }
         .boxed()
@@ -3144,136 +3770,54 @@ fn local_search_grep(cx: &mut Context) {
         1, // contents
         [],
         config,
-        move |cx, FileResult { path, line_num, .. }, action| {
-            let doc = match cx.editor.open(path, action) {
-                Ok(id) => doc_mut!(cx.editor, &id),
-                Err(e) => {
-                    cx.editor
-                        .set_error(format!("Failed to open file '{}': {}", path.display(), e));
-                    return;
-                }
-            };
-
-            let line_num = *line_num;
-            let view = view_mut!(cx.editor);
-            let text = doc.text();
-            if line_num >= text.len_lines() {
-                cx.editor.set_error(
-                    "The line you jumped to does not exist anymore because the file has changed.",
-                );
-                return;
-            }
-            let start = text.line_to_char(line_num);
-            let end = text.line_to_char((line_num + 1).min(text.len_lines()));
-
-            doc.set_selection(view.id, Selection::single(start, end));
-            if action.align_view(view, doc.id()) {
-                align_view(doc, view, Align::Center);
-            }
+        move |cx, GrepResult { line, .. }, action| {
+            buffer_search_jump(cx, line.doc_id, line.line_num, action)
         },
     )
-    .with_preview(|_editor, FileResult { path, line_num, .. }| {
-        Some((path.as_path().into(), Some((*line_num, *line_num))))
+    .with_preview(|editor, GrepResult { line, .. }| {
+        buffer_search_preview(editor, line.doc_id, line.line_num)
     })
     .with_history_register(Some(reg))
-    .with_dynamic_query(get_files, Some(275))
+    .with_dynamic_query(get_lines, Some(275))
     .with_title("Buffer Search");
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+    crate::ui::quickfix::show_from_command(cx, picker);
 }
 
+/// Fuzzy search over the lines of the current buffer.
+///
+/// The lines come from the buffer's text (including unsaved edits, and buffers without a
+/// file), not from the file on disk. They are added to the picker on a blocking thread, so a
+/// big buffer neither blocks the UI nor gets cut short.
 fn local_search_fuzzy(cx: &mut Context) {
-    #[derive(Debug)]
-    struct FileResult {
-        path: std::sync::Arc<PathBuf>,
-        line_num: usize,
-        file_contents_byte_start: usize,
-        file_contents_byte_end: usize,
-    }
-
     struct LocalSearchData {
-        file_contents: String,
+        // A snapshot of the buffer; cloning a rope is cheap.
+        text: Rope,
         number_style: Style,
     }
 
-    let current_document = doc!(cx.editor);
-    let Some(current_document_path) = current_document.path() else {
-        cx.editor.set_error("Failed to get current document path");
-        return;
-    };
-
-    let file_contents = std::fs::read_to_string(current_document_path).unwrap();
-
-    let current_document_path = std::sync::Arc::new(current_document_path.to_path_buf());
-
-    let file_results: Vec<FileResult> = file_contents
-        .lines()
-        .enumerate()
-        .filter_map(|(line_num, line)| {
-            if !line.trim().is_empty() {
-                // SAFETY: The offsets will be used to index back into the original `file_contents` String
-                // as a byte slice. Since the `file_contents` will be moved into the `Picker` as part of
-                // `editor_data`, we know that the `Picker` will take ownership of the underlying String,
-                // so it will be valid for displaying the `Span` as long as the user uses the `Picker`
-                // (the `Picker` gets dropped only when a new `Picker` is created). Furthermore, the
-                // process of reconstructing a `&str` back requires that we have access to the original
-                // `String` anyways so we can index into it, as is the case when we construct the `Span`
-                // when creating the `PickerColumn`s, so we know that we are returning the correct
-                // substring from the original `file_contents`.
-                // In fact, since we only store offsets, and accessing them from safe rust, there is
-                // no risk of memory safety (like our &str not living long enough). The only real
-                // bug would be moving out the original underlying `String` (which we obviously
-                // don't do). This would lead to an out of bounds crash in the `PickerColumn` function
-                // call, or a crash when we recreate back the &str if the new underlying `String`
-                // makes it so that our byte offsets index into the middle of a Unicode grapheme cluster.
-                // Last but not least, it could make it so that we do display the lines correctly,
-                // but these are from a different underlying `String` than the original, which would be
-                // different from the lines in the current buffer.
-                let beg =
-                    unsafe { line.as_ptr().byte_offset_from(file_contents.as_ptr()) } as usize;
-                let end = beg + line.len();
-                let result = FileResult {
-                    path: current_document_path.clone(),
-                    line_num,
-                    file_contents_byte_start: beg,
-                    file_contents_byte_end: end,
-                };
-                Some(result)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let doc = doc!(cx.editor);
+    let doc_id = doc.id();
+    let text = doc.text().clone();
 
     let config = LocalSearchData {
         number_style: cx.editor.theme.get("constant.numeric.integer"),
-        file_contents,
+        text: text.clone(),
     };
 
     let columns = [
-        PickerColumn::new("line", |item: &FileResult, config: &LocalSearchData| {
-            let line_num = (item.line_num + 1).to_string();
-            // files can never contain more than 99_999_999 lines
-            // thus using maximum line length to be 8 for this formatter is valid
-            let max_line_num_length = 8;
-            // whitespace padding to align results after the line number
-            let padding_length = max_line_num_length - line_num.len();
-            let padding = " ".repeat(padding_length);
-            // create column value to be displayed in the picker
-            Cell::from(Spans::from(vec![
-                Span::styled(line_num, config.number_style),
-                Span::raw(padding),
-            ]))
-        }),
-        PickerColumn::new("", |item: &FileResult, config: &LocalSearchData| {
-            // extract line content to be displayed in the picker
-            let slice = &config.file_contents.as_bytes()
-                [item.file_contents_byte_start..item.file_contents_byte_end];
-            let content = std::str::from_utf8(slice).unwrap();
-            // create column value to be displayed in the picker
-            Cell::from(Spans::from(vec![Span::raw(content)]))
+        PickerColumn::new(
+            "line",
+            |item: &BufferSearchLine, config: &LocalSearchData| {
+                buffer_search_line_number_cell(item.line_num, config.number_style)
+            },
+        ),
+        PickerColumn::new("", |item: &BufferSearchLine, config: &LocalSearchData| {
+            let text = config.text.slice(..);
+            let start = text.line_to_char(item.line_num);
+            let end = line_end_char_index(&text, item.line_num);
+            Cell::from(Spans::from(vec![Span::raw(String::from(
+                text.slice(start..end),
+            ))]))
         }),
     ];
 
@@ -3285,50 +3829,31 @@ fn local_search_fuzzy(cx: &mut Context) {
         1, // contents
         [],
         config,
-        move |cx, FileResult { path, line_num, .. }, action| {
-            let doc = match cx.editor.open(path, action) {
-                Ok(id) => doc_mut!(cx.editor, &id),
-                Err(e) => {
-                    cx.editor
-                        .set_error(format!("Failed to open file '{}': {}", path.display(), e));
-                    return;
-                }
-            };
-
-            let line_num = *line_num;
-            let view = view_mut!(cx.editor);
-            let text = doc.text();
-            if line_num >= text.len_lines() {
-                cx.editor.set_error(
-                    "The line you jumped to does not exist anymore because the file has changed.",
-                );
-                return;
-            }
-            let start = text.line_to_char(line_num);
-            let end = text.line_to_char((line_num + 1).min(text.len_lines()));
-
-            doc.set_selection(view.id, Selection::single(start, end));
-            if action.align_view(view, doc.id()) {
-                align_view(doc, view, Align::Center);
-            }
+        move |cx, line: &BufferSearchLine, action| {
+            buffer_search_jump(cx, line.doc_id, line.line_num, action)
         },
     )
-    .with_preview(|_editor, FileResult { path, line_num, .. }| {
-        Some((path.as_path().into(), Some((*line_num, *line_num))))
+    .with_preview(|editor, line: &BufferSearchLine| {
+        buffer_search_preview(editor, line.doc_id, line.line_num)
     })
     .with_history_register(Some(reg))
     .with_title("Buffer Search");
 
     let injector = picker.injector();
-    let timeout = std::time::Instant::now() + std::time::Duration::from_millis(30);
-    for file_result in file_results {
-        if injector.push(file_result).is_err() {
-            break;
+    tokio::task::spawn_blocking(move || {
+        for (line_num, line) in text.lines().enumerate() {
+            if line.chars().all(char::is_whitespace) {
+                continue;
+            }
+            if injector
+                .push(BufferSearchLine { doc_id, line_num })
+                .is_err()
+            {
+                // The picker was closed.
+                break;
+            }
         }
-        if std::time::Instant::now() >= timeout {
-            break;
-        }
-    }
+    });
 
     cx.push_layer(Box::new(overlaid(
         picker,
@@ -3571,9 +4096,7 @@ fn delete_selection_impl(cx: &mut Context, op: Operation, yank: YankAction) {
         let reg_name = cx
             .register
             .unwrap_or_else(|| cx.editor.config.load().default_yank_register);
-        if cx.editor.config.load().persistence.clipboard {
-            persistence::write_clipboard_file(&values);
-        }
+        persist_clipboard(&cx.editor.config.load(), cx.jobs, reg_name, &values);
         if let Err(err) = cx.editor.registers.write(reg_name, values) {
             cx.editor.set_error(err.to_string());
             return;
@@ -3756,19 +4279,22 @@ fn file_picker(cx: &mut Context) {
     }
     let picker = ui::file_picker(cx.editor, root);
     if cx.editor.config().file_picker.hide_preview {
-        let overlay = ui::overlay::Overlay {
-            content: picker,
-            calc_child_size: Box::new(|rect| {
-                ui::overlay::clip_rect_relative(rect.clip_bottom(2), 75, 90)
-            }),
-        };
-        cx.push_layer(Box::new(overlay));
+        cx.push_layer(Box::new(ui::overlay::overlaid_list(picker)));
     } else {
         cx.push_layer(Box::new(overlaid(
             picker,
             cx.editor.config().fullscreen_overlay,
         )));
     }
+}
+
+fn recent_picker(cx: &mut Context) {
+    let root = find_workspace().0;
+    let picker = ui::recent_picker(cx.editor, root);
+    cx.push_layer(Box::new(overlaid(
+        picker,
+        cx.editor.config().fullscreen_overlay,
+    )));
 }
 
 fn file_picker_in_current_buffer_directory(cx: &mut Context) {
@@ -3814,69 +4340,62 @@ fn file_picker_in_current_directory(cx: &mut Context) {
     )));
 }
 
-/// Toggles the pinned explorer panel. The floating window has its own toggle
-/// (`explorer_float_toggle`) and is never opened from here: an open float is
-/// swapped for the pinned panel instead.
-pub fn explorer_toggle(cx: &mut Context) {
+/// Shows the explorer on the side the config sets (`[editor.explorer] side`: `left`,
+/// `right` or `floating`), read when it opens, or hides it. A floating window opened with
+/// `explorer_float` is swapped for the configured side instead of being hidden.
+pub fn explorer(cx: &mut Context) {
+    let configured = cx.editor.config().explorer.side;
     let panel = &mut cx.editor.explorer_panel;
     if !panel.visible {
-        // Hidden: show the panel and take focus.
+        // Hidden: show it where the config says, and take focus.
         panel.visible = true;
         panel.focused = true;
+        panel.floating = false;
+        // A floating window opens centered at its configured size.
+        panel.floating_geometry = None;
         explorer_install_layer(cx);
-    } else if panel.floating {
-        // A float is up: this key belongs to the pinned panel, so show that
-        // one in its place.
+    } else if panel.floating && configured != helix_view::explorer::ExplorerSide::Floating {
+        // A float of `explorer_float` is up: show the configured side in its place.
         panel.floating = false;
         panel.focused = true;
-    } else if panel.focused {
-        // Focused: hide (the plain "toggle" case).
-        panel.hide();
     } else {
-        // Visible but the editor has the keyboard (e.g. after opening a
-        // file from the tree or Esc): refocus the tree.
-        panel.focused = true;
+        // Open: hide it, whether the tree or the editor has the keyboard.
+        // Use `explorer_focus` (`C-h`) to move back to the tree instead.
+        panel.hide();
     }
 }
 
-/// Toggles the explorer as a floating window, independently of the pinned
-/// panel's toggle and of its side: closing the window leaves no trace that
-/// makes `explorer_toggle` reopen it.
-pub fn explorer_float_toggle(cx: &mut Context) {
+/// Shows the explorer as a floating window, whatever side the config sets, or hides it
+/// when it is one. Closing it leaves no trace: `explorer` opens the configured side again.
+pub fn explorer_float(cx: &mut Context) {
+    let floating = cx.editor.explorer_side() == helix_view::explorer::ExplorerSide::Floating;
     let panel = &mut cx.editor.explorer_panel;
-    if panel.visible && panel.floating {
+    if panel.visible && floating {
         panel.hide();
     } else {
         panel.visible = true;
         panel.focused = true;
         panel.floating = true;
+        // Every floating window opens centered at its configured size.
+        panel.floating_geometry = None;
         explorer_install_layer(cx);
     }
 }
 
 pub fn explorer_focus(cx: &mut Context) {
-    // Move keyboard focus to the tree, opening the panel if it was hidden.
+    // Move keyboard focus to the tree (from the code or the quickfix panel), opening the
+    // panel if it was hidden. The same whatever side it is on.
     cx.editor.explorer_panel.visible = true;
     cx.editor.explorer_panel.focused = true;
+    cx.editor.quickfix_panel.focused = false;
     explorer_install_layer(cx);
 }
 
-pub fn explorer_left(cx: &mut Context) {
-    explorer_show_side(cx, helix_view::explorer::ExplorerSide::Left);
-}
-
-pub fn explorer_right(cx: &mut Context) {
-    explorer_show_side(cx, helix_view::explorer::ExplorerSide::Right);
-}
-
-pub fn explorer_float(cx: &mut Context) {
-    // Show the floating window (without touching the pinned side), and take
-    // focus.
-    let panel = &mut cx.editor.explorer_panel;
-    panel.visible = true;
-    panel.focused = true;
-    panel.floating = true;
-    explorer_install_layer(cx);
+/// Hands keyboard focus to the buffer area, from the explorer tree or the quickfix panel.
+/// The panels stay visible; this only changes where keys go.
+pub fn explorer_blur(cx: &mut Context) {
+    cx.editor.explorer_panel.focused = false;
+    cx.editor.quickfix_panel.focused = false;
 }
 
 pub fn explorer_refresh(cx: &mut Context) {
@@ -3915,7 +4434,89 @@ pub fn explorer_reveal(cx: &mut Context) {
     }));
 }
 
+/// The commands of the explorer's own actions (`[keys.explorer]`): each runs its action on the
+/// explorer, from anywhere, showing the explorer and giving it the keyboard first.
+macro_rules! explorer_action_commands {
+    ($($name:ident),* $(,)?) => {
+        $(
+            fn $name(cx: &mut Context) {
+                explorer_action(cx, stringify!($name));
+            }
+        )*
+    };
+}
+explorer_action_commands!(
+    explorer_open,
+    explorer_open_vsplit,
+    explorer_open_hsplit,
+    explorer_collapse,
+    explorer_parent_folder,
+    explorer_first_row,
+    explorer_last_row,
+    explorer_filter,
+    explorer_toggle_hidden,
+    explorer_create,
+    explorer_create_folder,
+    explorer_rename,
+    explorer_delete,
+    explorer_cut,
+    explorer_copy,
+    explorer_paste,
+    explorer_toggle_mark,
+    explorer_mark_range,
+    explorer_unmark_all,
+    explorer_close,
+    explorer_leave
+);
+
+fn explorer_action(cx: &mut Context, action: &'static str) {
+    // (the explorer hides itself: nothing to show first)
+    if action == "explorer_close" {
+        cx.editor.explorer_panel.hide();
+        return;
+    }
+    cx.editor.explorer_panel.visible = true;
+    cx.editor.explorer_panel.focused = true;
+    cx.editor.quickfix_panel.focused = false;
+    cx.callback.push(Box::new(move |compositor, cx| {
+        if !install_explorer(cx.editor, compositor) {
+            return;
+        }
+        let Some(explorer) =
+            compositor.find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
+        else {
+            return;
+        };
+        // a prompt or a confirmation box of the action
+        if let Some(crate::compositor::EventResult::Consumed(Some(callback))) =
+            explorer.run_action(action, cx)
+        {
+            callback(compositor, cx);
+        }
+    }));
+}
+
 /// Enqueues a full tree reload once the compositor is reachable.
+/// Refreshes the explorer tree from disk when the panel is showing, used by
+/// `:reload` and `:reload-all`. Unlike `explorer_refresh` this never opens a
+/// hidden panel, and it leaves the status line alone so the reload's own
+/// message is not replaced.
+pub(crate) fn explorer_refresh_if_visible(editor: &Editor, jobs: &mut Jobs) {
+    if !editor.explorer_panel.visible {
+        return;
+    }
+    jobs.callback(Box::pin(async move {
+        let call: Callback = Callback::EditorCompositor(Box::new(|editor, compositor| {
+            if let Some(explorer) =
+                compositor.find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
+            {
+                explorer.refresh_keep(editor, None);
+            }
+        }));
+        Ok(call)
+    }));
+}
+
 fn explorer_refresh_job(cx: &mut Context, keep: Option<std::path::PathBuf>) {
     cx.jobs.callback(Box::pin(async move {
         let call: Callback = Callback::EditorCompositor(Box::new(move |editor, compositor| {
@@ -3932,57 +4533,56 @@ fn explorer_refresh_job(cx: &mut Context, keep: Option<std::path::PathBuf>) {
 
 /// Shows the panel pinned on `side` (and records the override). Any floating
 /// window is replaced by the pinned panel.
-fn explorer_show_side(cx: &mut Context, side: helix_view::explorer::ExplorerSide) {
-    cx.editor.explorer_panel.side = Some(side);
-    cx.editor.explorer_panel.floating = false;
-    cx.editor.explorer_panel.visible = true;
-    cx.editor.explorer_panel.focused = true;
-    explorer_install_layer(cx);
-}
-
-/// Installs the explorere layer (building the tree on first use). The layer
+/// Installs the explorer layer (building the tree on first use). The layer
 /// is never removed again: toggling only flips `explorer_panel.visible`, so
 /// hide/show stays cheap and stateful.
 fn explorer_install_layer(cx: &mut Context) {
     cx.jobs.callback(Box::pin(async move {
         let call: Callback = Callback::EditorCompositor(Box::new(|editor, compositor| {
-            if !editor.explorer_panel.visible {
-                return;
-            }
-            if compositor
-                .find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
-                .is_some()
-            {
-                return;
-            }
-
-            let root = find_workspace().0;
-            if !root.exists() {
-                editor.set_error("Workspace directory does not exist");
-                editor.explorer_panel.hide();
-                return;
-            }
-
-            match ui::explorer::Explorer::new(&root, editor) {
-                Ok(explorer) => compositor.push(Box::new(explorer)),
-                Err(err) => {
-                    editor.set_error(format!("Failed to open explorer: {err}"));
-                    editor.explorer_panel.hide();
-                    return;
-                }
-            }
-
-            // Best-effort reveal of the current file.
-            if editor.config().explorer.auto_reveal && helix_view::doc!(editor).path().is_some() {
-                if let Some(explorer) =
-                    compositor.find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
-                {
-                    explorer.reveal_document(editor);
-                }
-            }
+            install_explorer(editor, compositor);
         }));
         Ok(call)
     }));
+}
+
+/// Pushes the explorer's layer when it is shown and not there yet (building the tree); whether
+/// it is there now.
+fn install_explorer(editor: &mut Editor, compositor: &mut crate::compositor::Compositor) -> bool {
+    if !editor.explorer_panel.visible {
+        return false;
+    }
+    if compositor
+        .find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
+        .is_some()
+    {
+        return true;
+    }
+
+    let root = find_workspace().0;
+    if !root.exists() {
+        editor.set_error("Workspace directory does not exist");
+        editor.explorer_panel.hide();
+        return false;
+    }
+
+    match ui::explorer::Explorer::new(&root, editor) {
+        Ok(explorer) => compositor.push(Box::new(explorer)),
+        Err(err) => {
+            editor.set_error(format!("Failed to open explorer: {err}"));
+            editor.explorer_panel.hide();
+            return false;
+        }
+    }
+
+    // Best-effort reveal of the current file.
+    if editor.config().explorer.auto_reveal && helix_view::doc!(editor).path().is_some() {
+        if let Some(explorer) =
+            compositor.find_id::<ui::explorer::Explorer>(ui::explorer::EXPLORER_ID)
+        {
+            explorer.reveal_document(editor);
+        }
+    }
+    true
 }
 
 fn file_explorer(cx: &mut Context) {
@@ -4090,8 +4690,6 @@ impl PathStyleConfig {
 }
 
 fn buffer_picker(cx: &mut Context) {
-    let current = view!(cx.editor).doc;
-
     struct BufferMeta<'a> {
         id: DocumentId,
         path: Option<Cow<'a, Path>>,
@@ -4100,26 +4698,32 @@ fn buffer_picker(cx: &mut Context) {
         focused_at: std::time::Instant,
     }
 
-    let new_meta = |doc: &Document| BufferMeta {
-        id: doc.id(),
-        path: doc
-            .path()
-            .map(ToOwned::to_owned)
-            .map(helix_stdx::path::get_relative_path),
-        is_modified: doc.is_modified(),
-        is_current: doc.id() == current,
-        focused_at: doc.focused_at,
-    };
+    fn new_meta(doc: &Document, current: DocumentId) -> BufferMeta<'static> {
+        BufferMeta {
+            id: doc.id(),
+            path: doc
+                .path()
+                .map(ToOwned::to_owned)
+                .map(helix_stdx::path::get_relative_path),
+            is_modified: doc.is_modified(),
+            is_current: doc.id() == current,
+            focused_at: doc.focused_at,
+        }
+    }
 
-    let mut items = cx
-        .editor
-        .documents
-        .values()
-        .map(new_meta)
-        .collect::<Vec<BufferMeta>>();
+    // Most recently used buffers first.
+    fn buffer_items(editor: &Editor) -> Vec<BufferMeta<'static>> {
+        let current = view!(editor).doc;
+        // the buffers of the bufferline: the tab page's with `[editor.bufferline] scope = "tab"`
+        let mut items = editor
+            .bufferline_documents()
+            .map(|doc| new_meta(doc, current))
+            .collect::<Vec<_>>();
+        items.sort_unstable_by_key(|item| std::cmp::Reverse(item.focused_at));
+        items
+    }
 
-    // mru
-    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.focused_at));
+    let items = buffer_items(cx.editor);
 
     let columns = [
         PickerColumn::new("id", |meta: &BufferMeta, _| meta.id.to_string().into()),
@@ -4189,7 +4793,26 @@ fn buffer_picker(cx: &mut Context) {
         });
         Some((meta.id.into(), lines))
     })
-    .with_title("Buffers");
+    .with_title("Buffers")
+    .with_live_refresh(
+        |editor| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for doc in editor.documents.values() {
+                (doc.id(), doc.path(), doc.is_modified()).hash(&mut hasher);
+            }
+            view!(editor).doc.hash(&mut hasher);
+            hasher.finish()
+        },
+        Some(Box::new(|editor, injector| {
+            for item in buffer_items(editor) {
+                if injector.push(item).is_err() {
+                    break;
+                }
+            }
+        })),
+        |meta| meta.id.to_string(),
+    );
     cx.push_layer(Box::new(overlaid(
         picker,
         cx.editor.config().fullscreen_overlay,
@@ -4205,15 +4828,10 @@ fn jumplist_picker(cx: &mut Context) {
         is_current: bool,
     }
 
-    for (view, _) in cx.editor.tree.views_mut() {
-        for doc_id in view.jumps.iter().map(|e| e.0).collect::<Vec<_>>().iter() {
-            let doc = doc_mut!(cx.editor, doc_id);
-            view.sync_changes(doc);
-        }
-    }
-
-    let new_meta = |view: &View, doc_id: DocumentId, selection: Selection| {
+    let new_meta = |view: &View, jump: &Jump| {
+        let doc_id = jump.doc_id;
         let doc = doc!(cx.editor, &doc_id);
+        let selection = jump.selection(doc);
         let text = doc.text().slice(..);
         let contents = selection
             .fragments(text)
@@ -4281,12 +4899,10 @@ fn jumplist_picker(cx: &mut Context) {
     let picker = Picker::new(
         columns,
         1, // path
-        cx.editor.tree.views().flat_map(|(view, _)| {
-            view.jumps
-                .iter()
-                .rev()
-                .map(|(doc_id, selection)| new_meta(view, *doc_id, selection.clone()))
-        }),
+        cx.editor
+            .tree
+            .views()
+            .flat_map(|(view, _)| view.jumps.iter().rev().map(|jump| new_meta(view, jump))),
         PathStyleConfig::new(&cx.editor.theme),
         |cx, meta, action| {
             cx.editor.switch(meta.id, action);
@@ -4304,132 +4920,160 @@ fn jumplist_picker(cx: &mut Context) {
         Some((meta.id.into(), Some((line, line))))
     })
     .with_title("Jumplist");
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+    crate::ui::quickfix::show_from_command(cx, picker);
 }
 
 fn changed_file_picker(cx: &mut Context) {
-    pub struct FileChangeData {
-        cwd: PathBuf,
-        style_untracked: Style,
-        style_modified: Style,
-        style_conflict: Style,
-        style_deleted: Style,
-        style_renamed: Style,
+    git::changed_file_picker(cx)
+}
+
+/// Replaces every changed hunk touched by a selection with its version in the
+/// diff base (`HEAD`). Does not save the file; undo with `u`.
+pub(crate) fn restore_change_impl(editor: &mut Editor) -> Result<usize, &'static str> {
+    let (view, doc) = current!(editor);
+    let handle = doc
+        .diff_handle()
+        .ok_or("No changes to restore: not a tracked file")?;
+    let (changes, count) = {
+        let diff = handle.load();
+        if diff.is_inverted() {
+            return Err("Cannot restore changes in this buffer");
+        }
+        let text = doc.text();
+        let base = diff.diff_base();
+        let line_ranges = doc.selection(view.id).line_ranges(text.slice(..));
+        let mut hunks: Vec<Hunk> = diff
+            .hunks_intersecting_line_ranges(line_ranges)
+            .cloned()
+            .collect();
+        hunks.sort_by_key(|hunk| hunk.after.start);
+        hunks.dedup_by_key(|hunk| hunk.after.start);
+
+        let end_of = |rope: &Rope, line: u32| {
+            if line as usize >= rope.len_lines() {
+                rope.len_chars()
+            } else {
+                rope.line_to_char(line as usize)
+            }
+        };
+        let changes: Vec<(usize, usize, Option<Tendril>)> = hunks
+            .iter()
+            .map(|hunk| {
+                let from = end_of(text, hunk.after.start);
+                let to = end_of(text, hunk.after.end);
+                let before_from = end_of(base, hunk.before.start);
+                let before_to = end_of(base, hunk.before.end);
+                let replacement: String = base.slice(before_from..before_to).into();
+                (
+                    from,
+                    to,
+                    (!replacement.is_empty()).then(|| replacement.into()),
+                )
+            })
+            .collect();
+        let count = changes.len();
+        (changes, count)
+    };
+    if changes.is_empty() {
+        return Ok(0);
     }
+    let transaction = Transaction::change(doc.text(), changes.into_iter());
+    doc.apply(&transaction, view.id);
+    Ok(count)
+}
 
-    let cwd = helix_stdx::env::current_working_dir();
-    if !cwd.exists() {
-        cx.editor
-            .set_error("Current working directory does not exist");
-        return;
+fn restore_change(cx: &mut Context) {
+    match restore_change_impl(cx.editor) {
+        Ok(0) => cx.editor.set_status("No changes under the selections"),
+        Ok(count) => cx.editor.set_status(format!(
+            "Restored {count} change{} from HEAD",
+            if count == 1 { "" } else { "s" }
+        )),
+        Err(err) => cx.editor.set_error(err),
     }
+}
 
-    let added = cx.editor.theme.get("diff.plus");
-    let modified = cx.editor.theme.get("diff.delta");
-    let conflict = cx.editor.theme.get("diff.delta.conflict");
-    let deleted = cx.editor.theme.get("diff.minus");
-    let renamed = cx.editor.theme.get("diff.delta.moved");
+fn git_file_history(cx: &mut Context) {
+    git_history::git_file_history(cx.editor, cx.jobs)
+}
 
-    let columns = [
-        PickerColumn::new("change", |change: &FileChange, data: &FileChangeData| {
-            let icons = ICONS.load();
-            match change {
-                FileChange::Untracked { .. } => Span::styled(
-                    format!("{}  untracked", icons.vcs().added()),
-                    data.style_untracked,
-                ),
-                FileChange::Modified { .. } => Span::styled(
-                    format!("{}  modified", icons.vcs().modified()),
-                    data.style_modified,
-                ),
-                FileChange::Conflict { .. } => Span::styled(
-                    format!("{}  conflict", icons.vcs().conflict()),
-                    data.style_conflict,
-                ),
-                FileChange::Deleted { .. } => Span::styled(
-                    format!("{}  deleted", icons.vcs().removed()),
-                    data.style_deleted,
-                ),
-                FileChange::Renamed { .. } => Span::styled(
-                    format!("{}  renamed", icons.vcs().renamed()),
-                    data.style_renamed,
-                ),
-            }
-            .into()
-        }),
-        PickerColumn::new("path", |change: &FileChange, data: &FileChangeData| {
-            let display_path = |path: &PathBuf| {
-                path.strip_prefix(&data.cwd)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string()
-            };
-            match change {
-                FileChange::Untracked { path } => display_path(path),
-                FileChange::Modified { path } => display_path(path),
-                FileChange::Conflict { path } => display_path(path),
-                FileChange::Deleted { path } => display_path(path),
-                FileChange::Renamed { from_path, to_path } => {
-                    format!("{} -> {}", display_path(from_path), display_path(to_path))
-                }
-            }
-            .into()
-        }),
-    ];
+fn git_history(cx: &mut Context) {
+    git_history::git_history(cx.editor, cx.jobs)
+}
 
-    let picker = Picker::new(
-        columns,
-        1, // path
-        [],
-        FileChangeData {
-            cwd: cwd.clone(),
-            style_untracked: added,
-            style_modified: modified,
-            style_conflict: conflict,
-            style_deleted: deleted,
-            style_renamed: renamed,
-        },
-        |cx, meta: &FileChange, action| {
-            let path_to_open = meta.path();
-            if let Err(e) = cx.editor.open(path_to_open, action) {
-                let err = if let Some(err) = e.source() {
-                    format!("{}", err)
-                } else {
-                    format!("unable to open \"{}\"", path_to_open.display())
-                };
-                cx.editor.set_error(err);
-            }
-        },
-    )
-    .with_preview(|_editor, meta| Some((meta.path().into(), None)))
-    .with_title("Changed Files");
-    let injector = picker.injector();
+fn add_to_location_list(cx: &mut Context) {
+    quicklist::add_to_location_list(cx)
+}
 
-    let trust_full = cx
-        .editor
-        .workspace_trust
-        .query(
-            &helix_loader::find_workspace_in(&cwd).0,
-            helix_loader::workspace_trust::TrustQuery::Git,
-        )
-        .is_trusted();
-    cx.editor
-        .diff_providers
-        .clone()
-        .for_each_changed_file(cwd, trust_full, move |change| match change {
-            Ok(change) => injector.push(change).is_ok(),
-            Err(err) => {
-                status::report_blocking(err);
-                true
+fn location_list_next(cx: &mut Context) {
+    quicklist::location_list_next(cx)
+}
+
+fn location_list_prev(cx: &mut Context) {
+    quicklist::location_list_prev(cx)
+}
+
+fn location_list_picker(cx: &mut Context) {
+    quicklist::location_list_picker(cx)
+}
+
+fn add_to_quicklist(cx: &mut Context) {
+    quicklist::add_to_quicklist(cx)
+}
+
+fn quicklist_next(cx: &mut Context) {
+    quicklist::quicklist_next(cx)
+}
+
+fn quicklist_prev(cx: &mut Context) {
+    quicklist::quicklist_prev(cx)
+}
+
+fn quicklist_next_in_file(cx: &mut Context) {
+    quicklist::quicklist_next_in_file(cx)
+}
+
+fn quicklist_prev_in_file(cx: &mut Context) {
+    quicklist::quicklist_prev_in_file(cx)
+}
+
+fn quickfix(cx: &mut Context) {
+    cx.callback
+        .push(Box::new(|compositor: &mut Compositor, cx| {
+            if cx.editor.quickfix_panel.visible {
+                ui::quickfix::close(compositor, cx.editor);
+            } else {
+                ui::quickfix::reopen(compositor, cx.editor);
             }
-        });
-    cx.push_layer(Box::new(overlaid(
-        picker,
-        cx.editor.config().fullscreen_overlay,
-    )));
+        }));
+}
+
+fn quickfix_focus(cx: &mut Context) {
+    cx.callback
+        .push(Box::new(|compositor: &mut Compositor, cx| {
+            ui::quickfix::reopen(compositor, cx.editor);
+        }));
+}
+
+fn quicklist_picker(cx: &mut Context) {
+    quicklist::quicklist_picker(cx)
+}
+
+/// Opens the undo tree of the focused buffer (`Space u`, `:undo-tree`).
+pub fn undo_tree(cx: &mut Context) {
+    let (view, doc) = current_ref!(cx.editor);
+    let (view_id, doc_id) = (view.id, doc.id());
+    if let Some(picker) = ui::undo_tree::picker(cx.editor, doc_id, view_id) {
+        crate::ui::quickfix::show_from_command(cx, picker);
+    }
+}
+
+fn snippet_picker(cx: &mut Context) {
+    snippets::snippet_picker(cx)
+}
+
+fn git_stash_picker(cx: &mut Context) {
+    git::git_stash_picker(cx)
 }
 
 pub fn command_palette(cx: &mut Context) {
@@ -4443,13 +5087,37 @@ pub fn command_palette(cx: &mut Context) {
                 .reverse_map();
 
             let mut commands: Vec<MappableCommand> = MappableCommand::STATIC_COMMAND_LIST.to_vec();
-            commands.extend(typed::TYPABLE_COMMAND_MAP.values().map(|cmd| {
+            // The list, not the map: the map has an entry per alias (and no order).
+            commands.extend(typed::TYPABLE_COMMAND_LIST.iter().map(|cmd| {
                 MappableCommand::Typable {
                     name: cmd.name.to_owned(),
                     args: String::new(),
                     doc: cmd.doc.to_owned(),
                 }
             }));
+
+            // Custom `[commands]` (unless hidden). One that shadows a built-in typable
+            // command replaces its entry, as running it does.
+            for (name, custom) in &cx.editor.config().commands {
+                if custom.hidden {
+                    continue;
+                }
+                let doc = custom
+                    .desc
+                    .clone()
+                    .unwrap_or_else(|| format!("Runs {}", custom.commands.join(", ")));
+                let command = MappableCommand::Typable {
+                    name: name.clone(),
+                    args: String::new(),
+                    doc,
+                };
+                match commands.iter_mut().find(|command| {
+                    matches!(command, MappableCommand::Typable { name: other, .. } if other == name)
+                }) {
+                    Some(existing) => *existing = command,
+                    None => commands.push(command),
+                }
+            }
 
             if let Some(pm) = &cx.plugin_manager {
                 commands.extend(pm.get_commands().into_iter().map(|meta| {
@@ -4463,12 +5131,26 @@ pub fn command_palette(cx: &mut Context) {
 
             let columns = [
                 ui::PickerColumn::new("name", |item, _| match item {
-                    MappableCommand::Typable { name, .. } => format!(":{name}").into(),
+                    // with its aliases: searching `quickfix` finds `:copen, :quickfix-open`
+                    MappableCommand::Typable { name, .. } => {
+                        let aliases = typed::TYPABLE_COMMAND_MAP
+                            .get(name.as_str())
+                            .filter(|cmd| cmd.name == name)
+                            .map_or(&[][..], |cmd| cmd.aliases);
+                        let mut text = format!(":{name}");
+                        for alias in aliases {
+                            text.push_str(", :");
+                            text.push_str(alias);
+                        }
+                        text.into()
+                    }
                     MappableCommand::Static { name, .. } => (*name).into(),
                     MappableCommand::Macro { .. } => {
                         unreachable!("macros aren't included in the command palette")
                     }
-                }),
+                })
+                // The descriptions keep most of the width.
+                .max_width(32),
                 ui::PickerColumn::new(
                     "bindings",
                     |item: &MappableCommand, keymap: &crate::keymap::ReverseKeymap| {
@@ -4488,7 +5170,8 @@ pub fn command_palette(cx: &mut Context) {
                             .unwrap_or_default()
                             .into()
                     },
-                ),
+                )
+                .max_width(16),
                 ui::PickerColumn::new("doc", |item: &MappableCommand, _| item.doc().into()),
             ];
 
@@ -4506,6 +5189,18 @@ pub fn command_palette(cx: &mut Context) {
 
                 command.execute(&mut ctx);
 
+                // What the command asked of the compositor (a picker or a prompt to open,
+                // ...), done once the palette is closed.
+                for callback in std::mem::take(&mut ctx.callback) {
+                    compositor::defer(callback);
+                }
+                if ctx.on_next_key_callback.is_some() {
+                    ctx.editor.set_error(format!(
+                        "'{}' waits for another key and can't run from the command palette",
+                        command.name()
+                    ));
+                }
+
                 if ctx.editor.tree.contains(focus) {
                     let config = ctx.editor.config();
                     let mode = ctx.editor.mode();
@@ -4519,7 +5214,10 @@ pub fn command_palette(cx: &mut Context) {
                     }
                 }
             })
-            .with_title("Command Palette");
+            .with_title("Command Palette")
+            // Descriptions are read from their start; the selected one is shown in full.
+            .truncate_start(false)
+            .wrap_selected(true);
             compositor.push(Box::new(overlaid(
                 picker,
                 cx.editor.config().fullscreen_overlay,
@@ -4551,12 +5249,17 @@ fn insert_at_line_start(cx: &mut Context) {
     insert_with_indent(cx, IndentFallbackPos::LineStart);
 }
 
-pub(crate) fn blame_line_impl(editor: &mut Editor, doc_id: DocumentId, cursor_line: u32) {
+pub(crate) fn blame_line_impl(
+    editor: &mut Editor,
+    doc_id: DocumentId,
+    cursor_line: u32,
+    popup: bool,
+) {
     let inline_blame_config = &editor.config().inline_blame;
     let Some(doc) = editor.document(doc_id) else {
         return;
     };
-    let line_blame = match doc.line_blame(cursor_line, &inline_blame_config.format) {
+    let line_blame = match doc.line_blame_data(cursor_line) {
         result
             if (result.is_ok() && doc.is_blame_potentially_out_of_date)
                 || matches!(result, Err(LineBlameError::NotReadyYet) if !inline_blame_config.auto_fetch) =>
@@ -4569,6 +5272,7 @@ pub(crate) fn blame_line_impl(editor: &mut Editor, doc_id: DocumentId, cursor_li
                         path: path.to_path_buf(),
                         doc_id: doc.id(),
                         line: Some(cursor_line),
+                        popup,
                     },
                 );
                 editor.set_status(format!("Requested blame for {}...", path.display()));
@@ -4592,12 +5296,28 @@ pub(crate) fn blame_line_impl(editor: &mut Editor, doc_id: DocumentId, cursor_li
         }
     };
 
-    editor.set_status(line_blame);
+    if popup {
+        let details = line_blame.details();
+        job::dispatch_blocking(move |_editor, compositor| {
+            git::show_blame_popup(compositor, details);
+        });
+    } else {
+        let mut line_blame = line_blame;
+        let text = line_blame.parse_format(&editor.config().inline_blame.format);
+        editor.set_status(text);
+    }
 }
 
 fn blame_line(cx: &mut Context) {
     let (view, doc) = current_ref!(cx.editor);
-    blame_line_impl(cx.editor, doc.id(), doc.cursor_line(view.id) as u32);
+    blame_line_impl(cx.editor, doc.id(), doc.cursor_line(view.id) as u32, false);
+}
+
+/// Commit details of the current line in a popup; `y` copies the commit id,
+/// `Y` the commit message.
+fn blame_details(cx: &mut Context) {
+    let (view, doc) = current_ref!(cx.editor);
+    blame_line_impl(cx.editor, doc.id(), doc.cursor_line(view.id) as u32, true);
 }
 
 // `A` inserts at the end of each line with a selection.
@@ -4663,7 +5383,9 @@ fn insert_with_indent(cx: &mut Context, cursor_fallback: IndentFallbackPos) {
                 IndentFallbackPos::LineEnd => line_end_char_index(&text, cursor_line),
             };
 
-            ranges.push(range.put_cursor(text, pos + offs, was_select_mode));
+            // `put_cursor` reads the old text, so shift by the indents inserted above only after.
+            let range = range.put_cursor(text, pos, was_select_mode);
+            ranges.push(Range::new(range.anchor + offs, range.head + offs));
 
             (cursor_line_start, cursor_line_start, None)
         }
@@ -4688,37 +5410,42 @@ async fn make_format_callback(
     let format = format.await;
 
     let call: job::Callback = Callback::Editor(Box::new(move |editor| {
-        if !editor.documents.contains_key(&doc_id) || !editor.tree.contains(view_id) {
+        if !editor.documents.contains_key(&doc_id) {
             return;
         }
 
-        let scrolloff = editor.config().scrolloff;
-        let doc = doc_mut!(editor, &doc_id);
-        let view = view_mut!(editor, view_id);
+        // The view can be closed while the formatter runs. The formatting is
+        // then dropped, but a save that was asked for must still happen.
+        if editor.tree.contains(view_id) {
+            let scrolloff = editor.config().scrolloff;
+            let doc = doc_mut!(editor, &doc_id);
+            let view = view_mut!(editor, view_id);
 
-        match format {
-            Ok(format) => {
-                if doc.version() == doc_version {
-                    doc.apply(&format, view.id);
-                    doc.append_changes_to_history(view);
-                    doc.detect_indent_and_line_ending();
-                    view.ensure_cursor_in_view(doc, scrolloff);
-                } else {
-                    log::info!("discarded formatting changes because the document changed");
+            match format {
+                Ok(format) => {
+                    if doc.version() == doc_version {
+                        doc.apply(&format, view.id);
+                        doc.append_changes_to_history(view);
+                        doc.detect_indent_and_line_ending();
+                        view.ensure_cursor_in_view(doc, scrolloff);
+                    } else {
+                        log::info!("discarded formatting changes because the document changed");
+                    }
+                }
+                Err(err) => {
+                    if write.is_none() {
+                        editor.set_error(err.to_string());
+                        return;
+                    }
+                    log::info!("failed to format '{}': {err}", doc.display_name());
                 }
             }
-            Err(err) => {
-                if write.is_none() {
-                    editor.set_error(err.to_string());
-                    return;
-                }
-                log::info!("failed to format '{}': {err}", doc.display_name());
-            }
+        } else if write.is_none() {
+            return;
         }
 
         if let Some((path, force)) = write {
-            let id = doc.id();
-            if let Err(err) = editor.save(id, path, force) {
+            if let Err(err) = editor.save(doc_id, path, force) {
                 editor.set_error(format!("Error saving: {}", err));
             }
         }
@@ -4755,7 +5482,29 @@ fn continued_line_comment_token<'a>(
     line_num: usize,
     byte_pos: usize,
 ) -> Option<&'a str> {
+    if line_num == 0 && text.starts_with("#!") {
+        return None;
+    }
     if let Some(syntax) = doc.syntax() {
+        // A comment token outside a comment, like `#` in a string, doesn't start a comment.
+        // Languages without a `comment.around` textobject keep continuing it.
+        let pos = byte_pos as u32;
+        let in_comment = syntax
+            .layers_for_byte_range(pos, pos)
+            .filter_map(|layer| {
+                let layer = syntax.layer(layer);
+                loader.textobject_query(layer.language)?.capture_covers(
+                    "comment.around",
+                    &layer.tree()?.root_node(),
+                    text,
+                    pos,
+                )
+            })
+            .reduce(|a, b| a || b);
+        if in_comment == Some(false) {
+            return None;
+        }
+
         let mut token = None;
         for layer in syntax.layers_for_byte_range(byte_pos as u32, byte_pos as u32) {
             let config = loader.language(syntax.layer(layer).language).config();
@@ -4868,8 +5617,8 @@ fn open(cx: &mut Context, open: Open, comment_continuation: CommentContinuation)
             ),
         };
 
-        let indent_len = indent.len();
-        let mut text = String::with_capacity(1 + indent_len);
+        let indent_len = indent.chars().count();
+        let mut text = String::with_capacity(1 + indent.len());
 
         if open == Open::Above && next_new_line_num == 0 {
             text.push_str(&indent);
@@ -4932,15 +5681,13 @@ fn open_above(cx: &mut Context) {
     open(cx, Open::Above, CommentContinuation::Enabled)
 }
 
-fn normal_mode(cx: &mut Context) {
+pub(crate) fn normal_mode(cx: &mut Context) {
     cx.editor.enter_normal_mode();
 }
 
 // Store a jump on the jumplist.
 fn push_jump(view: &mut View, doc: &mut Document) {
-    doc.append_changes_to_history(view);
-    let jump = (doc.id(), doc.selection(view.id).clone());
-    view.push_jump(doc, jump);
+    view.push_jump(doc);
 }
 
 fn goto_line(cx: &mut Context) {
@@ -4994,12 +5741,15 @@ fn goto_last_line_impl(cx: &mut Context, movement: Movement) {
     let text = doc.text().slice(..);
     let annotations = &view.fold_annotations(doc);
 
-    let last_visible_line = if let Some(fold) = annotations
-        .superest_fold_containing(text.len_lines(), |fold| fold.start.line..=fold.end.line)
+    // Folds end at most on the last line, `len_lines() - 1`; when one hides it, go to the
+    // header of the outermost such fold.
+    let last_line = text.len_lines().saturating_sub(1);
+    let last_visible_line = if let Some(fold) =
+        annotations.superest_fold_containing(last_line, |fold| fold.start.line..=fold.end.line)
     {
-        fold.start.line - 1
+        text.char_to_line(fold.header())
     } else {
-        text.len_lines().saturating_sub(1)
+        last_line
     };
 
     let line_idx = if text.line(last_visible_line).len_chars() == 0 {
@@ -5062,6 +5812,114 @@ fn goto_last_modification(cx: &mut Context) {
         push_jump(view, doc);
         doc.set_selection(view.id, selection);
     }
+}
+
+fn goto_older_change(cx: &mut Context) {
+    goto_change_in_list(cx, Direction::Backward)
+}
+
+fn goto_newer_change(cx: &mut Context) {
+    goto_change_in_list(cx, Direction::Forward)
+}
+
+/// `g;` / `g,`: to the place of an older / newer change of the buffer (Vim's changelist).
+/// A window walks the list from the newest change; a new change starts it again from there.
+fn goto_change_in_list(cx: &mut Context, direction: Direction) {
+    let count = cx.count();
+    let extend = cx.editor.mode == Mode::Select;
+    let (view, doc) = current!(cx.editor);
+    let list = &doc.changelist;
+    let positions = list.positions();
+    let walking = view
+        .changelist_walk
+        .filter(|&(id, generation, _)| id == doc.id() && generation == list.generation())
+        .map(|(_, _, index)| index);
+    let index = match (direction, walking) {
+        (Direction::Backward, Some(index)) => index.checked_sub(count),
+        (Direction::Backward, None) => positions.len().checked_sub(count),
+        (Direction::Forward, Some(index)) => {
+            Some(index + count).filter(|&index| index < positions.len())
+        }
+        (Direction::Forward, None) => None,
+    };
+    let Some(index) = index else {
+        let message = match (positions.is_empty(), direction) {
+            (true, _) => "no changes in this buffer",
+            (false, Direction::Backward) => "at the oldest change",
+            (false, Direction::Forward) => "at the newest change",
+        };
+        cx.editor.set_error(message);
+        return;
+    };
+    let text = doc.text().slice(..);
+    let position = positions[index].min(text.len_chars());
+    view.changelist_walk = Some((doc.id(), list.generation(), index));
+    let selection = doc
+        .selection(view.id)
+        .clone()
+        .transform(|range| range.put_cursor(text, position, extend));
+    doc.set_selection(view.id, selection);
+}
+
+/// `A-Z`: saves the selections, all of them, under a register name (`^` without one), like
+/// Kakoune's `Z`.
+fn save_selections(cx: &mut Context) {
+    let register = cx.register.unwrap_or('^');
+    let (view, doc) = current!(cx.editor);
+    // (in the text of a revision: the edits made since are mapped when restoring)
+    doc.append_changes_to_history(view);
+    let saved = helix_view::editor::SavedSelections {
+        document: doc.id(),
+        revision: doc.get_current_revision(),
+        selection: doc.selection(view.id).clone(),
+    };
+    let count = saved.selection.len();
+    cx.editor.saved_selections.insert(register, saved);
+    cx.editor.set_status(format!(
+        "Saved {count} selection{} in {register}",
+        if count == 1 { "" } else { "s" }
+    ));
+}
+
+/// `A-z`: restores the selections saved under a register name (`^` without one), in their
+/// buffer, like Kakoune's `z`.
+fn restore_selections(cx: &mut Context) {
+    restore_saved_selections(cx, false)
+}
+
+/// `A-m`: adds the saved selections to the selections (in the same buffer; in another,
+/// they are restored there), to gather cursors from several places.
+fn add_saved_selections(cx: &mut Context) {
+    restore_saved_selections(cx, true)
+}
+
+fn restore_saved_selections(cx: &mut Context, add: bool) {
+    let register = cx.register.unwrap_or('^');
+    let Some(saved) = cx.editor.saved_selections.get(&register).cloned() else {
+        cx.editor
+            .set_error(format!("no selections saved in {register}"));
+        return;
+    };
+    let add = add && view!(cx.editor).doc == saved.document;
+    if view!(cx.editor).doc != saved.document {
+        cx.editor.switch(saved.document, Action::Replace);
+    }
+    let (view, doc) = current!(cx.editor);
+    let restored = doc.map_selection_from_revision(&saved.selection, saved.revision);
+    let selection = if add {
+        let current = doc.selection(view.id);
+        let ranges: SmallVec<[Range; 1]> = current
+            .ranges()
+            .iter()
+            .chain(restored.ranges())
+            .copied()
+            .collect();
+        Selection::new(ranges, current.primary_index())
+    } else {
+        restored
+    };
+    push_jump(view, doc);
+    doc.set_selection(view.id, selection);
 }
 
 fn goto_last_modified_file(cx: &mut Context) {
@@ -5355,10 +6213,13 @@ pub mod insert {
             if !cursors_after_whitespace {
                 if doc.active_snippet.is_some() {
                     goto_next_tabstop(cx);
-                } else {
-                    move_parent_node_end(cx);
+                    return;
                 }
-                return;
+                // Without a syntax tree there is no parent node to move to.
+                if doc.syntax().is_some() {
+                    move_parent_node_end(cx);
+                    return;
+                }
             }
         }
 
@@ -5784,6 +6645,7 @@ fn commit_undo_checkpoint(cx: &mut Context) {
 fn yank(cx: &mut Context) {
     yank_impl(
         cx.editor,
+        cx.jobs,
         cx.register
             .unwrap_or(cx.editor.config().default_yank_register),
     );
@@ -5791,16 +6653,63 @@ fn yank(cx: &mut Context) {
 }
 
 fn yank_to_clipboard(cx: &mut Context) {
-    yank_impl(cx.editor, '+');
+    yank_impl(cx.editor, cx.jobs, '+');
     exit_select_mode(cx);
 }
 
 fn yank_to_primary_clipboard(cx: &mut Context) {
-    yank_impl(cx.editor, '*');
+    yank_impl(cx.editor, cx.jobs, '*');
     exit_select_mode(cx);
 }
 
-fn yank_impl(editor: &mut Editor, register: char) {
+/// Saves `values` as the persisted clipboard, which startup restores into the `"` register.
+///
+/// Only a write to `"` or to the configured default yank register (the register a plain yank or
+/// delete fills) is persisted, so yanking into a named register does not overwrite the persisted
+/// clipboard, and the black hole register `_` never writes. The file is written on a blocking
+/// thread, not the UI thread; the write is waited for before exiting, and a write that finishes
+/// after a newer one is dropped so the file always holds the latest yank.
+fn persist_clipboard(
+    config: &helix_view::editor::Config,
+    jobs: &Jobs,
+    register: char,
+    values: &[String],
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    static REQUESTED: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: Mutex<u64> = Mutex::new(0);
+
+    // The default registers and the system clipboards (`Space y`) persist, as they
+    // always did; the black hole and named registers never overwrite the file.
+    if !config.persistence.clipboard
+        || !matches!(register, '"' | '+' | '*') && register != config.default_yank_register
+    {
+        return;
+    }
+
+    let seq = REQUESTED.fetch_add(1, Ordering::Relaxed) + 1;
+    let values = values.to_vec();
+    jobs.add(
+        job::Job::new(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut written = WRITTEN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *written < seq {
+                    persistence::write_clipboard_file(&values);
+                    *written = seq;
+                }
+            })
+            .await?;
+            Ok(())
+        })
+        .wait_before_exiting(),
+    );
+}
+
+fn yank_impl(editor: &mut Editor, jobs: &Jobs, register: char) {
     let (view, doc) = current!(editor);
     let text = doc.text().slice(..);
 
@@ -5810,18 +6719,27 @@ fn yank_impl(editor: &mut Editor, register: char) {
         .map(Cow::into_owned)
         .collect();
     let selections = values.len();
+    let flashed = yanked_ranges(doc.selection(view.id).iter());
 
-    if editor.config().persistence.clipboard {
-        persistence::write_clipboard_file(&values);
-    }
+    persist_clipboard(&editor.config.load(), jobs, register, &values);
 
     match editor.registers.write(register, values) {
-        Ok(_) => editor.set_status(format!(
-            "yanked {selections} selection{} to register {register}",
-            if selections == 1 { "" } else { "s" }
-        )),
+        Ok(_) => {
+            editor.flash_yank(flashed);
+            editor.set_status(format!(
+                "yanked {selections} selection{} to register {register}",
+                if selections == 1 { "" } else { "s" }
+            ))
+        }
         Err(err) => editor.set_error(err.to_string()),
     }
+}
+
+/// The char ranges of the selections yanked, for [`Editor::flash_yank`].
+fn yanked_ranges<'a>(
+    ranges: impl Iterator<Item = &'a helix_core::Range>,
+) -> Vec<std::ops::Range<usize>> {
+    ranges.map(|range| range.from()..range.to()).collect()
 }
 
 fn yank_joined_impl(editor: &mut Editor, separator: &str, register: char) {
@@ -5830,6 +6748,7 @@ fn yank_joined_impl(editor: &mut Editor, separator: &str, register: char) {
 
     let selection = doc.selection(view.id);
     let selections = selection.len();
+    let flashed = yanked_ranges(selection.iter());
     let joined = selection
         .fragments(text)
         .fold(String::new(), |mut acc, fragment| {
@@ -5841,10 +6760,13 @@ fn yank_joined_impl(editor: &mut Editor, separator: &str, register: char) {
         });
 
     match editor.registers.write(register, vec![joined]) {
-        Ok(_) => editor.set_status(format!(
-            "joined and yanked {selections} selection{} to register {register}",
-            if selections == 1 { "" } else { "s" }
-        )),
+        Ok(_) => {
+            editor.flash_yank(flashed);
+            editor.set_status(format!(
+                "joined and yanked {selections} selection{} to register {register}",
+                if selections == 1 { "" } else { "s" }
+            ))
+        }
         Err(err) => editor.set_error(err.to_string()),
     }
 }
@@ -5876,10 +6798,15 @@ fn yank_primary_selection_impl(editor: &mut Editor, register: char) {
     let (view, doc) = current!(editor);
     let text = doc.text().slice(..);
 
-    let selection = doc.selection(view.id).primary().fragment(text).to_string();
+    let primary = doc.selection(view.id).primary();
+    let selection = primary.fragment(text).to_string();
+    let flashed = yanked_ranges(std::iter::once(&primary));
 
     match editor.registers.write(register, vec![selection]) {
-        Ok(_) => editor.set_status(format!("yanked primary selection to register {register}",)),
+        Ok(_) => {
+            editor.flash_yank(flashed);
+            editor.set_status(format!("yanked primary selection to register {register}",))
+        }
         Err(err) => editor.set_error(err.to_string()),
     }
 }
@@ -6019,6 +6946,58 @@ fn paste_primary_clipboard_after(cx: &mut Context) {
 fn paste_primary_clipboard_before(cx: &mut Context) {
     paste(cx.editor, '*', Paste::Before, cx.count());
     exit_select_mode(cx);
+}
+
+/// `Alt-r`: asks for a text and replaces every selection with it. `.` replaces the selections
+/// that exist then with the same text.
+fn replace_selections_with_text(cx: &mut Context) {
+    let prompt = ui::Prompt::new(
+        "replace:".into(),
+        None,
+        ui::completers::none,
+        |cx, input: &str, event: PromptEvent| {
+            if event != PromptEvent::Validate || input.is_empty() {
+                return;
+            }
+            replace_selections_with(cx.editor, input);
+
+            // `.` repeats "change the selections, type the text": the same thing, seen from
+            // the insert mode the editor view replays.
+            let keys: Vec<_> = input
+                .chars()
+                .map(|c| {
+                    ui::editor::InsertEvent::Key(KeyEvent {
+                        code: KeyCode::Char(c),
+                        modifiers: helix_view::keyboard::KeyModifiers::NONE,
+                    })
+                })
+                .collect();
+            cx.jobs.callback(async move {
+                let callback = crate::job::Callback::EditorCompositor(Box::new(
+                    move |_editor: &mut Editor, compositor: &mut Compositor| {
+                        if let Some(view) = compositor.find::<ui::EditorView>() {
+                            view.last_insert = (MappableCommand::change_selection_noyank, keys);
+                        }
+                    },
+                ));
+                Ok(callback)
+            });
+        },
+    );
+    cx.push_layer(Box::new(prompt));
+}
+
+fn replace_selections_with(editor: &mut Editor, text: &str) {
+    let scrolloff = editor.config().scrolloff;
+    let (view, doc) = current!(editor);
+    let text = Tendril::from(text);
+    let selection = doc.selection(view.id);
+    let transaction = Transaction::change_by_selection(doc.text(), selection, |range| {
+        (range.from(), range.to(), Some(text.clone()))
+    });
+    doc.apply(&transaction, view.id);
+    doc.append_changes_to_history(view);
+    view.ensure_cursor_in_view(doc, scrolloff);
 }
 
 fn replace_with_yanked(cx: &mut Context) {
@@ -6261,6 +7240,9 @@ fn format_selections(cx: &mut Context) {
                 let transaction =
                     helix_lsp::util::generate_transaction_from_edits(&text, res, offset_encoding);
                 job::dispatch(move |editor, _compositor| {
+                    if !editor.tree.contains(view_id) {
+                        return;
+                    }
                     let Some(doc) = editor.document_mut(doc_id) else {
                         return;
                     };
@@ -6287,41 +7269,36 @@ fn join_selections_impl(cx: &mut Context, select_space: bool) {
 
     let mut changes = Vec::new();
 
+    // Joining onto the empty line after a final newline would delete that newline.
+    let last_line = slice.char_to_line(slice.len_chars().saturating_sub(1));
+
     for selection in doc.selection(view.id) {
         let (start, mut end) = selection.line_range(slice);
         if start == end {
-            end = (end + 1).min(text.len_lines() - 1);
+            end += 1;
         }
+        let end = end.min(last_line);
         let lines = start..end;
 
         changes.reserve(lines.len());
 
-        // Strip the comment leader of joined lines using the comment tokens of the layer at this selection.
-        let byte = slice.char_to_byte(slice.line_to_char(start));
-        let comment_tokens = doc
-            .language_config_at(&loader, byte)
-            .and_then(|config| config.comment_tokens.as_deref())
-            .unwrap_or(&[]);
-        // Sort by length to handle Rust's /// vs //
-        let mut comment_tokens: Vec<&str> = comment_tokens.iter().map(|x| x.as_str()).collect();
-        comment_tokens.sort_unstable_by_key(|x| std::cmp::Reverse(x.len()));
-
         let first_line_idx = slice.line_to_char(start);
         let first_line_idx = skip_while(slice, first_line_idx, |ch| matches!(ch, ' ' | '\t'))
             .unwrap_or(first_line_idx);
-        let first_line = slice.slice(first_line_idx..);
-        let mut current_comment_token = comment_tokens
-            .iter()
-            .find(|token| first_line.starts_with(token));
+        let mut current_comment_token = continued_line_comment_token(
+            doc,
+            &loader,
+            slice,
+            start,
+            slice.char_to_byte(first_line_idx),
+        );
 
         for line in lines {
             let start = line_end_char_index(&slice, line);
             let mut end = text.line_to_char(line + 1);
             end = skip_while(slice, end, |ch| matches!(ch, ' ' | '\t')).unwrap_or(end);
-            let slice_from_end = slice.slice(end..);
-            if let Some(token) = comment_tokens
-                .iter()
-                .find(|token| slice_from_end.starts_with(token))
+            if let Some(token) =
+                continued_line_comment_token(doc, &loader, slice, line + 1, slice.char_to_byte(end))
             {
                 if Some(token) == current_comment_token {
                     end += token.chars().count();
@@ -6454,6 +7431,74 @@ pub fn completion(cx: &mut Context) {
     cx.editor
         .handlers
         .trigger_completions(cursor, doc.id(), view.id);
+}
+
+/// Inserts the visible inline completion (ghost text) at the cursor.
+pub fn inline_completion_accept(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    let Some(completion) = doc.inline_completion(view.id).cloned() else {
+        return;
+    };
+    doc.inline_completions.clear();
+
+    let transaction = Transaction::change(
+        doc.text(),
+        [(
+            completion.cursor,
+            completion.cursor,
+            Some(completion.text.as_str().into()),
+        )]
+        .into_iter(),
+    )
+    .with_selection(Selection::point(
+        completion.cursor + completion.text.chars().count(),
+    ));
+    doc.apply(&transaction, view.id);
+    doc.append_changes_to_history(view);
+
+    // Servers can ask for a command to run after the insertion (e.g. telemetry).
+    if let Some(command) = completion.command {
+        let future = doc
+            .language_servers()
+            .find(|server| server.id() == completion.server)
+            .and_then(|server| server.command(command));
+        if let Some(future) = future {
+            cx.jobs.callback(async move {
+                if let Err(err) = future.await {
+                    log::debug!("inline completion command failed: {err}");
+                }
+                Ok(job::Callback::Editor(Box::new(|_| {})))
+            });
+        }
+    }
+}
+
+pub fn inline_completion_dismiss(cx: &mut Context) {
+    let doc = doc_mut!(cx.editor);
+    doc.inline_completions.clear();
+}
+
+/// Requests an inline completion now, whatever `auto-trigger` is set to.
+pub fn inline_completion_trigger(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    helix_event::send_blocking(
+        &cx.editor.handlers.inline_completion,
+        helix_view::handlers::lsp::InlineCompletionEvent {
+            doc: doc.id(),
+            view: view.id,
+            manual: true,
+        },
+    );
+}
+
+pub fn inline_completion_next(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    doc.inline_completions.cycle(view.id, true);
+}
+
+pub fn inline_completion_prev(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    doc.inline_completions.cycle(view.id, false);
 }
 
 // comments
@@ -6725,7 +7770,8 @@ fn expand_selection(cx: &mut Context) {
             // check if selection is different from the last one
             if *current_selection != selection {
                 // save current selection so it can be restored using shrink_selection
-                view.object_selections.push(current_selection.clone());
+                view.object_selections
+                    .push(((doc.id(), doc.version()), current_selection.clone()));
 
                 doc.set_selection(view.id, selection);
             }
@@ -6738,9 +7784,9 @@ fn shrink_selection(cx: &mut Context) {
     let motion = |editor: &mut Editor| {
         let (view, doc) = current!(editor);
         let current_selection = doc.selection(view.id);
-        // try to restore previous selection
-        if let Some(prev_selection) = view.object_selections.pop() {
-            if current_selection.contains(&prev_selection) {
+        // try to restore previous selection unless stale
+        if let Some((key, prev_selection)) = view.object_selections.pop() {
+            if key == (doc.id(), doc.version()) && current_selection.contains(&prev_selection) {
                 doc.set_selection(view.id, prev_selection);
                 return;
             } else {
@@ -6898,19 +7944,56 @@ fn rotate_view_reverse(cx: &mut Context) {
 }
 
 fn jump_view_right(cx: &mut Context) {
-    cx.editor.focus_direction(tree::Direction::Right)
+    jump_view(cx, tree::Direction::Right)
 }
 
 fn jump_view_left(cx: &mut Context) {
-    cx.editor.focus_direction(tree::Direction::Left)
+    jump_view(cx, tree::Direction::Left)
 }
 
 fn jump_view_up(cx: &mut Context) {
-    cx.editor.focus_direction(tree::Direction::Up)
+    jump_view(cx, tree::Direction::Up)
 }
 
 fn jump_view_down(cx: &mut Context) {
-    cx.editor.focus_direction(tree::Direction::Down)
+    jump_view(cx, tree::Direction::Down)
+}
+
+/// Moves the focus to the view in `direction`, or past the last view to a panel: the pinned
+/// explorer on its side, the quickfix panel under the bottom view (the panel itself handles
+/// the keys that leave it, see `Picker::handle_docked_event`). From the explorer, the
+/// direction away from its edge goes back to the code.
+fn jump_view(cx: &mut Context, direction: tree::Direction) {
+    use tree::Direction;
+    let editor = &mut *cx.editor;
+    let explorer = ui::explorer::pinned_direction(editor);
+    if editor.explorer_panel.focused {
+        let away = match explorer {
+            Some(Direction::Left) => Some(Direction::Right),
+            Some(Direction::Right) => Some(Direction::Left),
+            _ => None,
+        };
+        if away == Some(direction) {
+            editor.explorer_panel.focused = false;
+            editor.quickfix_panel.focused = false;
+        }
+        return;
+    }
+    if editor
+        .tree
+        .find_split_in_direction(editor.tree.focus, direction)
+        .is_none()
+    {
+        if direction == Direction::Down && editor.quickfix_panel.visible {
+            ui::quickfix::focus(editor);
+            return;
+        }
+        if explorer == Some(direction) {
+            ui::explorer::focus(editor);
+            return;
+        }
+    }
+    editor.focus_direction(direction)
 }
 
 fn swap_view_right(cx: &mut Context) {
@@ -6982,6 +8065,30 @@ fn wclose(cx: &mut Context) {
     let view_id = view!(cx.editor).id;
     // close current split
     cx.editor.close(view_id);
+}
+
+fn tab_new(cx: &mut Context) {
+    let doc_id = doc!(cx.editor).id();
+    cx.editor.new_tab(doc_id);
+}
+
+fn tab_close(cx: &mut Context) {
+    if let Err(err) = cx.editor.close_tab() {
+        cx.editor.set_error(err);
+    }
+}
+
+fn tab_next(cx: &mut Context) {
+    let count = cx.editor.tree.tab_count();
+    let next = (cx.editor.tree.active_tab() + cx.count()) % count;
+    cx.editor.switch_tab(next);
+}
+
+fn tab_previous(cx: &mut Context) {
+    let count = cx.editor.tree.tab_count();
+    let back = cx.count() % count;
+    let previous = (cx.editor.tree.active_tab() + count - back) % count;
+    cx.editor.switch_tab(previous);
 }
 
 fn wonly(cx: &mut Context) {
@@ -7076,18 +8183,24 @@ fn copy_between_registers(cx: &mut Context) {
 }
 
 fn align_view_top(cx: &mut Context) {
-    let (view, doc) = current!(cx.editor);
-    align_view(doc, view, Align::Top);
+    smoothly(cx, |cx| {
+        let (view, doc) = current!(cx.editor);
+        align_view(doc, view, Align::Top);
+    });
 }
 
 fn align_view_center(cx: &mut Context) {
-    let (view, doc) = current!(cx.editor);
-    align_view(doc, view, Align::Center);
+    smoothly(cx, |cx| {
+        let (view, doc) = current!(cx.editor);
+        align_view(doc, view, Align::Center);
+    });
 }
 
 fn align_view_bottom(cx: &mut Context) {
-    let (view, doc) = current!(cx.editor);
-    align_view(doc, view, Align::Bottom);
+    smoothly(cx, |cx| {
+        let (view, doc) = current!(cx.editor);
+        align_view(doc, view, Align::Bottom);
+    });
 }
 
 fn align_view_middle(cx: &mut Context) {
@@ -7117,11 +8230,12 @@ fn align_view_middle(cx: &mut Context) {
 }
 
 fn scroll_up(cx: &mut Context) {
-    scroll(cx, cx.count(), Direction::Backward, false);
+    // (one row at a time does not animate: see `animate_scroll`)
+    smoothly(cx, |cx| scroll(cx, cx.count(), Direction::Backward, false));
 }
 
 fn scroll_down(cx: &mut Context) {
-    scroll(cx, cx.count(), Direction::Forward, false);
+    smoothly(cx, |cx| scroll(cx, cx.count(), Direction::Forward, false));
 }
 
 fn goto_ts_object_impl(cx: &mut Context, object: &'static str, direction: Direction) {
@@ -7272,6 +8386,266 @@ fn select_textobject_around_entry(cx: &mut Context) {
     textobject_treesitter(cx, textobject::TextObject::Around, "entry");
 }
 
+fn select_textobject_inside_xml_element(cx: &mut Context) {
+    textobject_treesitter(cx, textobject::TextObject::Inside, "xml-element");
+}
+
+fn select_textobject_around_xml_element(cx: &mut Context) {
+    textobject_treesitter(cx, textobject::TextObject::Around, "xml-element");
+}
+
+fn range_contains_range(range: Range, other: Range) -> bool {
+    range.from() <= other.from() && other.to() <= range.to()
+}
+
+fn select_all_treesitter_textobject_ranges(
+    text: RopeSlice,
+    range: Range,
+    objtype: textobject::TextObject,
+    obj_name: &str,
+    syntax: Option<&Syntax>,
+    loader: &helix_core::syntax::Loader,
+) -> SmallVec<[Range; 1]> {
+    let Some(syntax) = syntax else {
+        return SmallVec::new();
+    };
+
+    let from = text.char_to_byte(range.from()) as u32;
+    let to = text.char_to_byte(range.to()) as u32;
+    let end = if to > from { to - 1 } else { to };
+    let layer = syntax.layer_for_byte_range(from, end);
+    let root = syntax.tree_for_byte_range(from, end).root_node();
+    let Some(textobject_query) = loader.textobject_query(syntax.layer(layer).language) else {
+        return SmallVec::new();
+    };
+
+    let capture_name = format!("{}.{}", obj_name, objtype);
+    let Some(nodes) = textobject_query.capture_nodes(&capture_name, &root, text) else {
+        return SmallVec::new();
+    };
+
+    nodes
+        .filter_map(|node| {
+            let start_byte = node.start_byte();
+            let end_byte = node.end_byte();
+            if start_byte > text.len_bytes() || end_byte > text.len_bytes() {
+                return None;
+            }
+
+            let object_range =
+                Range::new(text.byte_to_char(start_byte), text.byte_to_char(end_byte))
+                    .with_direction(range.direction());
+
+            range_contains_range(range, object_range).then_some(object_range)
+        })
+        .collect()
+}
+
+fn select_all_word_textobject_ranges(
+    text: RopeSlice,
+    range: Range,
+    objtype: textobject::TextObject,
+    long: bool,
+) -> SmallVec<[Range; 1]> {
+    let mut ranges = SmallVec::new();
+    let mut pos = range.from();
+
+    while pos < range.to() {
+        let object_range = textobject::textobject_word(text, Range::point(pos), objtype, 1, long)
+            .with_direction(range.direction());
+
+        // An object that ends at `pos` (a WORD found from the whitespace after it) was
+        // taken already: taking it again would not move on, forever.
+        if !object_range.is_empty()
+            && object_range.to() > pos
+            && range_contains_range(range, object_range)
+        {
+            ranges.push(object_range);
+            pos = object_range.to();
+        } else {
+            pos = next_grapheme_boundary(text, pos);
+        }
+    }
+
+    ranges
+}
+
+fn select_all_paragraph_textobject_ranges(
+    text: RopeSlice,
+    range: Range,
+    objtype: textobject::TextObject,
+) -> SmallVec<[Range; 1]> {
+    let mut ranges = SmallVec::new();
+    let mut pos = range.from();
+
+    while pos < range.to() {
+        let object_range = textobject::textobject_paragraph(text, Range::point(pos), objtype, 1)
+            .with_direction(range.direction());
+
+        // As for words: only an object past `pos` moves on.
+        if !object_range.is_empty()
+            && object_range.to() > pos
+            && range_contains_range(range, object_range)
+        {
+            ranges.push(object_range);
+            pos = object_range.to();
+        } else {
+            pos = next_grapheme_boundary(text, pos);
+        }
+    }
+
+    ranges
+}
+
+fn select_all_textobjects_ranges(
+    editor: &mut Editor,
+    objtype: textobject::TextObject,
+    ch: char,
+) -> Result<Option<Selection>, ()> {
+    let (view, doc) = current!(editor);
+    let loader: &helix_core::syntax::Loader = &editor.syn_loader.load();
+    let text = doc.text().slice(..);
+    let selection = doc.selection(view.id).clone();
+    let mut ranges = SmallVec::new();
+
+    for range in selection {
+        match ch {
+            'w' => ranges.extend(select_all_word_textobject_ranges(
+                text, range, objtype, false,
+            )),
+            'W' => ranges.extend(select_all_word_textobject_ranges(
+                text, range, objtype, true,
+            )),
+            'p' => ranges.extend(select_all_paragraph_textobject_ranges(text, range, objtype)),
+            't' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "class",
+                doc.syntax(),
+                loader,
+            )),
+            'f' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "function",
+                doc.syntax(),
+                loader,
+            )),
+            'a' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "parameter",
+                doc.syntax(),
+                loader,
+            )),
+            'c' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "comment",
+                doc.syntax(),
+                loader,
+            )),
+            'T' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "test",
+                doc.syntax(),
+                loader,
+            )),
+            'e' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "entry",
+                doc.syntax(),
+                loader,
+            )),
+            'x' => ranges.extend(select_all_treesitter_textobject_ranges(
+                text,
+                range,
+                objtype,
+                "xml-element",
+                doc.syntax(),
+                loader,
+            )),
+            'g' => {
+                let Some(diff_handle) = doc.diff_handle() else {
+                    editor.set_status("Diff is not available in current buffer");
+                    return Err(());
+                };
+                let diff = diff_handle.load();
+                ranges.extend((0..diff.len()).filter_map(|idx| {
+                    let hunk_range =
+                        hunk_range(diff.nth_hunk(idx), text).with_direction(range.direction());
+                    range_contains_range(range, hunk_range).then_some(hunk_range)
+                }));
+            }
+            'd' => {
+                ranges.extend(doc.diagnostics().iter().filter_map(|diagnostic| {
+                    let diagnostic_range = Range::new(diagnostic.range.start, diagnostic.range.end)
+                        .with_direction(range.direction());
+                    range_contains_range(range, diagnostic_range).then_some(diagnostic_range)
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    Ok((!ranges.is_empty()).then(|| Selection::new(ranges, 0)))
+}
+
+fn select_all_textobjects(cx: &mut Context, objtype: textobject::TextObject) {
+    cx.on_next_key(move |cx, event| {
+        cx.editor.autoinfo = None;
+        let Some(ch) = event.char() else {
+            return;
+        };
+
+        match select_all_textobjects_ranges(cx.editor, objtype, ch) {
+            Ok(Some(selection)) => {
+                let (view, doc) = current!(cx.editor);
+                doc.set_selection(view.id, selection);
+            }
+            Ok(None) => cx.editor.set_error("nothing selected"),
+            Err(()) => {}
+        }
+    });
+
+    let title = match objtype {
+        textobject::TextObject::Inside => "Select all inside",
+        textobject::TextObject::Around => "Select all around",
+        _ => return,
+    };
+    let help_text = [
+        ("w", "Word"),
+        ("W", "WORD"),
+        ("p", "Paragraph"),
+        ("t", "Type definition (tree-sitter)"),
+        ("f", "Function (tree-sitter)"),
+        ("a", "Argument/parameter (tree-sitter)"),
+        ("c", "Comment (tree-sitter)"),
+        ("T", "Test (tree-sitter)"),
+        ("e", "Data structure entry (tree-sitter)"),
+        ("g", "Change"),
+        ("d", "Diagnostic"),
+        ("x", "(X)HTML element (tree-sitter)"),
+    ];
+    cx.editor.autoinfo = Some(Info::new(title, &help_text));
+}
+
+fn select_all_textobjects_around(cx: &mut Context) {
+    select_all_textobjects(cx, textobject::TextObject::Around);
+}
+
+fn select_all_textobjects_inner(cx: &mut Context) {
+    select_all_textobjects(cx, textobject::TextObject::Inside);
+}
+
 fn textobject_treesitter(
     cx: &mut Context,
     obj_type: textobject::TextObject,
@@ -7296,6 +8670,28 @@ fn textobject_treesitter(
                 &loader,
                 count,
             )
+        });
+        doc.set_selection(view.id, selection);
+    };
+    cx.editor.apply_motion(motion);
+}
+
+fn select_textobject_inside_indentation(cx: &mut Context) {
+    textobject_indentation(cx, textobject::TextObject::Inside);
+}
+
+fn select_textobject_around_indentation(cx: &mut Context) {
+    textobject_indentation(cx, textobject::TextObject::Around);
+}
+
+fn textobject_indentation(cx: &mut Context, textobject: textobject::TextObject) {
+    let count = cx.count();
+    let motion = move |editor: &mut Editor| {
+        let (view, doc) = current!(editor);
+        let text = doc.text().slice(..);
+        let tab_width = doc.tab_width();
+        let selection = doc.selection(view.id).clone().transform(|range| {
+            textobject::textobject_indentation(text, range, textobject, count, tab_width)
         });
         doc.set_selection(view.id, selection);
     };
@@ -7635,7 +9031,7 @@ fn surround_delete(cx: &mut Context) {
     cx.editor.autoinfo = Some(Info::new("Delete surrounding pair of", &SURROUND_HELP_TEXT));
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum ShellBehavior {
     Replace,
     Ignore,
@@ -7661,39 +9057,54 @@ fn shell_append_output(cx: &mut Context) {
 
 fn shell_keep_pipe(cx: &mut Context) {
     shell_prompt(cx, "keep-pipe:".into(), |cx, args| {
-        let shell = &cx.editor.config().shell;
+        let shell = cx.editor.config().shell.clone();
+        let cmd = args.join(" ");
         let (view, doc) = current!(cx.editor);
+        let (doc_id, view_id, version) = (doc.id(), view.id, doc.version());
         let selection = doc.selection(view.id);
-
-        let mut ranges = SmallVec::with_capacity(selection.len());
         let old_index = selection.primary_index();
-        let mut index: Option<usize> = None;
         let text = doc.text().slice(..);
+        let inputs: Vec<(Range, Rope)> = selection
+            .ranges()
+            .iter()
+            .map(|range| (*range, range.slice(text).into()))
+            .collect();
 
-        for (i, range) in selection.ranges().iter().enumerate() {
-            let fragment = range.slice(text);
-            if let Err(err) = shell_impl(shell, args.join(" ").as_str(), Some(fragment.into())) {
-                log::debug!("Shell command failed: {}", err);
-            } else {
-                ranges.push(*range);
-                if i >= old_index && index.is_none() {
-                    index = Some(ranges.len() - 1);
+        // The commands run in the background so the editor stays responsive.
+        let guard = ShellJobGuard::new();
+        let job = async move {
+            let mut kept = Vec::with_capacity(inputs.len());
+            for (i, (range, input)) in inputs.into_iter().enumerate() {
+                match shell_impl_async(&shell, &cmd, Some(input)).await {
+                    Ok(_) => kept.push((i, range)),
+                    Err(err) => log::debug!("Shell command failed: {}", err),
                 }
             }
-        }
-
-        if ranges.is_empty() {
-            cx.editor.set_error("No selections remaining");
-            return;
-        }
-
-        let index = index.unwrap_or_else(|| ranges.len() - 1);
-        doc.set_selection(view.id, Selection::new(ranges, index));
+            let call: job::Callback = Callback::Editor(Box::new(move |editor| {
+                let _guard = guard;
+                let Some(doc) = editor.documents.get_mut(&doc_id) else {
+                    return;
+                };
+                if doc.version() != version || !doc.selections().contains_key(&view_id) {
+                    editor.set_error("keep-pipe discarded: the document changed");
+                    return;
+                }
+                if kept.is_empty() {
+                    editor.set_error("No selections remaining");
+                    return;
+                }
+                let index = kept
+                    .iter()
+                    .position(|(i, _)| *i >= old_index)
+                    .unwrap_or(kept.len() - 1);
+                let ranges: SmallVec<[Range; 1]> =
+                    kept.into_iter().map(|(_, range)| range).collect();
+                doc.set_selection(view_id, Selection::new(ranges, index));
+            }));
+            Ok(call)
+        };
+        cx.jobs.callback(job);
     });
-}
-
-fn shell_impl(shell: &[String], cmd: &str, input: Option<Rope>) -> anyhow::Result<Tendril> {
-    tokio::task::block_in_place(|| helix_lsp::block_on(shell_impl_async(shell, cmd, input)))
 }
 
 async fn shell_impl_async(
@@ -7763,49 +9174,119 @@ async fn shell_impl_async(
     Ok(Tendril::from(output))
 }
 
+/// Number of shell commands running in the background (and not applied yet).
+static SHELL_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a background shell command until it is dropped.
+struct ShellJobGuard;
+
+impl ShellJobGuard {
+    fn new() -> Self {
+        SHELL_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ShellJobGuard {
+    fn drop(&mut self) {
+        SHELL_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether shell commands are still running; the integration tests wait for them.
+#[cfg(feature = "integration")]
+pub fn shell_jobs_running() -> bool {
+    SHELL_JOBS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
+    let behavior = *behavior;
     let pipe = match behavior {
         ShellBehavior::Replace | ShellBehavior::Ignore => true,
         ShellBehavior::Insert | ShellBehavior::Append => false,
     };
 
-    let config = cx.editor.config();
-    let shell = &config.shell;
+    let shell = cx.editor.config().shell.clone();
+    let cmd = cmd.to_owned();
     let (view, doc) = current!(cx.editor);
-    let selection = doc.selection(view.id);
+    let (doc_id, view_id, version) = (doc.id(), view.id, doc.version());
+    let selection = doc.selection(view_id).clone();
+    let text = doc.text().slice(..);
+    // (input, whether the input ends with a newline) for every selection
+    let inputs: Vec<(Rope, bool)> = selection
+        .ranges()
+        .iter()
+        .map(|range| {
+            let input = range.slice(text);
+            (Rope::from(input), input.ends_with("\n"))
+        })
+        .collect();
+
+    // the output takes the document's line endings
+    let line_ending = doc.line_ending;
+
+    // The command runs in the background so the editor stays responsive; its
+    // output is applied afterwards, as long as the document did not change.
+    let guard = ShellJobGuard::new();
+    let job = async move {
+        let mut outputs: Vec<Tendril> = Vec::with_capacity(inputs.len());
+        let mut shared: Option<Tendril> = None;
+        for (input, ends_with_newline) in inputs {
+            if let Some(output) = &shared {
+                outputs.push(output.clone());
+                continue;
+            }
+            let mut output = shell_impl_async(&shell, &cmd, pipe.then_some(input)).await?;
+            if !ends_with_newline && output.ends_with('\n') {
+                output.pop();
+                if output.ends_with('\r') {
+                    output.pop();
+                }
+            }
+            let output = Tendril::from(
+                LINE_ENDING_REGEX
+                    .replace_all(&output, line_ending.as_str())
+                    .as_ref(),
+            );
+            if !pipe {
+                shared = Some(output.clone());
+            }
+            outputs.push(output);
+        }
+
+        let call: job::Callback = Callback::Editor(Box::new(move |editor| {
+            let _guard = guard;
+            if !editor.documents.contains_key(&doc_id) || !editor.tree.contains(view_id) {
+                return;
+            }
+            if doc!(editor, &doc_id).version() != version {
+                editor.set_error("Shell command output discarded: the document changed");
+                return;
+            }
+            apply_shell_output(editor, doc_id, view_id, &selection, outputs, behavior);
+        }));
+        Ok(call)
+    };
+    cx.jobs.callback(job);
+}
+
+/// Inserts the output of a shell command for each selection range.
+fn apply_shell_output(
+    editor: &mut Editor,
+    doc_id: DocumentId,
+    view_id: ViewId,
+    selection: &Selection,
+    outputs: Vec<Tendril>,
+    behavior: ShellBehavior,
+) {
+    let scrolloff = editor.config().scrolloff;
+    let doc = doc_mut!(editor, &doc_id);
+    let view = view_mut!(editor, view_id);
 
     let mut changes = Vec::with_capacity(selection.len());
     let mut ranges = SmallVec::with_capacity(selection.len());
-    let text = doc.text().slice(..);
-
-    let mut shell_output: Option<Tendril> = None;
     let mut offset = 0isize;
-    for range in selection.ranges() {
-        let output = if let Some(output) = shell_output.as_ref() {
-            output.clone()
-        } else {
-            let input = range.slice(text);
-            match shell_impl(shell, cmd, pipe.then(|| input.into())) {
-                Ok(mut output) => {
-                    if !input.ends_with("\n") && output.ends_with('\n') {
-                        output.pop();
-                        if output.ends_with('\r') {
-                            output.pop();
-                        }
-                    }
-
-                    if !pipe {
-                        shell_output = Some(output.clone());
-                    }
-                    output
-                }
-                Err(err) => {
-                    cx.editor.set_error(err.to_string());
-                    return;
-                }
-            }
-        };
-
+    for (range, output) in selection.ranges().iter().zip(outputs) {
         let output_len = output.chars().count();
 
         let (from, to, deleted_len) = match behavior {
@@ -7832,7 +9313,7 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
         changes.push((from, to, Some(output)));
     }
 
-    if behavior != &ShellBehavior::Ignore {
+    if behavior != ShellBehavior::Ignore {
         let transaction = Transaction::change(doc.text(), changes.into_iter())
             .with_selection(Selection::new(ranges, selection.primary_index()));
         doc.apply(&transaction, view.id);
@@ -7841,7 +9322,7 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
 
     // after replace cursor may be out of bounds, do this to
     // make sure cursor is in view and update scroll as well
-    view.ensure_cursor_in_view(doc, config.scrolloff);
+    view.ensure_cursor_in_view(doc, scrolloff);
 }
 
 fn shell_prompt<F>(cx: &mut Context, prompt: Cow<'static, str>, mut callback_fn: F)
@@ -7941,199 +9422,103 @@ pub enum MoveSelection {
     Above,
 }
 
-#[derive(Clone)]
-struct ExtendedChange {
-    line_start: usize,
-    line_end: usize,
-    line_text: Option<Tendril>,
-    line_selection: Option<(usize, usize)>,
-}
-
 /// Move line or block of text in specified direction.
 /// The function respects single line, single selection, multiple lines using
 /// several cursors and multiple selections.
+///
+/// The lines of all selections are merged into sorted blocks of lines (overlapping or adjacent
+/// line ranges become one block, since they move together). Each block swaps places with the
+/// line above or below it; a block already at the edge of the document stays where it is
+/// without stopping the other blocks. The swap keeps the length of the text, so each block's
+/// change is independent and the changes never overlap.
 fn move_selection(cx: &mut Context, direction: MoveSelection) {
     let (view, doc) = current!(cx.editor);
-    let selection = doc.selection(view.id);
-    let text = doc.text();
+    let selection = doc.selection(view.id).clone();
+    // A cheap snapshot: the old positions are still needed after the change is applied.
+    let text = doc.text().clone();
     let slice = text.slice(..);
-    let mut last_step_changes: Vec<ExtendedChange> = vec![];
-    let mut at_doc_edge = false;
-    let all_changes = selection.into_iter().map(|range| {
-        let (start, end) = range.line_range(slice);
-        let line_start = text.line_to_char(start);
-        let line_end = line_end_char_index(&slice, end);
-        let line_text = text.slice(line_start..line_end).to_string();
-        let next_line = match direction {
-            MoveSelection::Above => start.saturating_sub(1),
-            MoveSelection::Below => end + 1,
-        };
-        let rel_pos_anchor = range.anchor - line_start;
-        let rel_pos_head = range.head - line_start;
-        let cursor_rel_pos = (rel_pos_anchor, rel_pos_head);
-        if next_line == start || next_line >= text.len_lines() || at_doc_edge {
-            at_doc_edge = true;
-            let changes = vec![ExtendedChange {
-                line_start,
-                line_end,
-                line_text: Some(line_text.into()),
-                line_selection: Some(cursor_rel_pos),
-            }];
-            last_step_changes = changes.clone();
-            changes
-        } else {
-            let next_line_start = text.line_to_char(next_line);
-            let next_line_end = line_end_char_index(&slice, next_line);
-            let next_line_text = text.slice(next_line_start..next_line_end).to_string();
-            let changes = match direction {
-                MoveSelection::Above => vec![
-                    ExtendedChange {
-                        line_start: next_line_start,
-                        line_end: next_line_end,
-                        line_text: Some(line_text.into()),
-                        line_selection: Some(cursor_rel_pos),
-                    },
-                    ExtendedChange {
-                        line_start,
-                        line_end,
-                        line_text: Some(next_line_text.into()),
-                        line_selection: None,
-                    },
-                ],
-                MoveSelection::Below => vec![
-                    ExtendedChange {
-                        line_start,
-                        line_end,
-                        line_text: Some(next_line_text.into()),
-                        line_selection: None,
-                    },
-                    ExtendedChange {
-                        line_start: next_line_start,
-                        line_end: next_line_end,
-                        line_text: Some(line_text.into()),
-                        line_selection: Some(cursor_rel_pos),
-                    },
-                ],
-            };
-            let changes = if last_step_changes.len() > 1 {
-                evaluate_changes(last_step_changes.clone(), changes, &direction)
-            } else {
-                changes
-            };
-            last_step_changes = changes.clone();
-            changes
-        }
-    });
+    let len_lines = slice.len_lines();
+    // A text ending in a line ending has an empty last "line" after it, which is not a line
+    // to swap with.
+    let last_line = if len_lines > 1 && slice.line(len_lines - 1).len_chars() == 0 {
+        len_lines - 2
+    } else {
+        len_lines - 1
+    };
 
-    /// Merge changes from subsequent cursors
-    fn evaluate_changes(
-        mut last_changes: Vec<ExtendedChange>,
-        current_changes: Vec<ExtendedChange>,
-        direction: &MoveSelection,
-    ) -> Vec<ExtendedChange> {
-        let mut current_it = current_changes.into_iter();
-        if let (Some(mut last), Some(mut current_first), Some(current_last)) =
-            (last_changes.pop(), current_it.next(), current_it.next())
-        {
-            if last.line_start == current_first.line_start {
-                match direction {
-                    MoveSelection::Above => {
-                        last.line_start = current_last.line_start;
-                        last.line_end = current_last.line_end;
-                        if let Some(first) = last_changes.pop() {
-                            last_changes.push(first)
-                        }
-                        last_changes.extend(vec![current_first, last]);
-                        last_changes
-                    }
-                    MoveSelection::Below => {
-                        current_first.line_start = last_changes[0].line_start;
-                        current_first.line_end = last_changes[0].line_end;
-                        last_changes[0] = current_first;
-                        last_changes.extend(vec![last, current_last]);
-                        last_changes
-                    }
+    // Blocks of lines (first, last, index of the block's first range) in document order.
+    let mut line_ranges: Vec<(usize, usize, usize)> = selection
+        .iter()
+        .enumerate()
+        .map(|(i, range)| {
+            let (start, end) = range.line_range(slice);
+            (start, end, i)
+        })
+        .collect();
+    line_ranges.sort_unstable();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for &(start, end, _) in &line_ranges {
+        match blocks.last_mut() {
+            Some((_, last_end)) if start <= *last_end + 1 => *last_end = (*last_end).max(end),
+            _ => blocks.push((start, end)),
+        }
+    }
+
+    let mut changes = Vec::new();
+    // (first line, last line, chars the block's text moves by) of the blocks that move.
+    let mut moved: Vec<(usize, usize, isize)> = Vec::new();
+    for (start, end) in blocks {
+        let block_start = slice.line_to_char(start);
+        let block_end = line_end_char_index(&slice, end);
+        match direction {
+            MoveSelection::Above => {
+                if start == 0 {
+                    continue;
                 }
-            } else {
-                if let Some(first) = last_changes.pop() {
-                    last_changes.push(first)
-                }
-                last_changes.extend(vec![last, current_first, current_last]);
-                last_changes
+                let prev_start = slice.line_to_char(start - 1);
+                let prev_end = line_end_char_index(&slice, start - 1);
+                let mut new_text = String::from(slice.slice(block_start..block_end));
+                new_text.extend(slice.slice(prev_end..block_start).chunks());
+                new_text.extend(slice.slice(prev_start..prev_end).chunks());
+                changes.push((prev_start, block_end, Some(Tendril::from(new_text))));
+                moved.push((start, end, -((block_start - prev_start) as isize)));
             }
-        } else {
-            last_changes
+            MoveSelection::Below => {
+                if end >= last_line {
+                    continue;
+                }
+                let next_start = slice.line_to_char(end + 1);
+                let next_end = line_end_char_index(&slice, end + 1);
+                let mut new_text = String::from(slice.slice(next_start..next_end));
+                new_text.extend(slice.slice(block_end..next_start).chunks());
+                new_text.extend(slice.slice(block_start..block_end).chunks());
+                changes.push((block_start, next_end, Some(Tendril::from(new_text))));
+                moved.push((start, end, (next_end - block_end) as isize));
+            }
         }
     }
-    let mut flattened: Vec<Vec<ExtendedChange>> = all_changes.into_iter().collect();
-    let last_changes = flattened.pop().unwrap_or_default();
-    let acc_cursors = get_adjusted_selection(doc, &last_changes, direction, at_doc_edge);
-    let changes = last_changes
-        .into_iter()
-        .map(|change| (change.line_start, change.line_end, change.line_text));
-    let new_sel = Selection::new(acc_cursors.into(), 0);
-    let transaction = Transaction::change(doc.text(), changes);
-    doc.apply(&transaction, view.id);
-    doc.set_selection(view.id, new_sel);
-}
-
-/// Returns selection range that is valid for the updated document
-/// This logic is necessary because it's not possible to apply changes
-/// to the document first and then set selection.
-fn get_adjusted_selection(
-    doc: &Document,
-    last_changes: &[ExtendedChange],
-    direction: MoveSelection,
-    at_doc_edge: bool,
-) -> Vec<Range> {
-    let mut first_change_len = 0;
-    let mut next_start = 0;
-    let mut acc_cursors: Vec<Range> = vec![];
-
-    for change in last_changes.iter() {
-        let change_len = change.line_text.as_ref().map_or(0, |x| x.chars().count());
-        if let Some((rel_anchor, rel_head)) = change.line_selection {
-            let (anchor, head) = if at_doc_edge {
-                let anchor = change.line_start + rel_anchor;
-                let head = change.line_start + rel_head;
-                (anchor, head)
-            } else {
-                match direction {
-                    MoveSelection::Above => {
-                        if next_start == 0 {
-                            next_start = change.line_start;
-                        }
-                        let anchor = next_start + rel_anchor;
-                        let head = next_start + rel_head;
-                        // If there is next cursor below, selection position should be adjusted
-                        // according to the length of the current line.
-                        next_start += change_len + doc.line_ending.len_chars();
-                        (anchor, head)
-                    }
-                    MoveSelection::Below => {
-                        let anchor = change.line_start + first_change_len + rel_anchor - change_len;
-                        let head = change.line_start + first_change_len + rel_head - change_len;
-                        (anchor, head)
-                    }
-                }
-            };
-            let cursor = Range::new(anchor, head);
-            if let Some(last) = acc_cursors.pop() {
-                if cursor.overlaps(&last) {
-                    acc_cursors.push(last);
-                } else {
-                    acc_cursors.push(last);
-                    acc_cursors.push(cursor);
-                };
-            } else {
-                acc_cursors.push(cursor);
-            };
-        } else {
-            first_change_len = change.line_text.as_ref().map_or(0, |x| x.chars().count());
-            next_start = 0;
-        };
+    if changes.is_empty() {
+        return;
     }
-    acc_cursors
+
+    let transaction = Transaction::change(&text, changes.into_iter());
+    doc.apply(&transaction, view.id);
+    let len_chars = doc.text().len_chars();
+
+    // The selections move with the text of their block.
+    let ranges: SmallVec<[Range; 1]> = selection
+        .iter()
+        .map(|range| {
+            let (start, _) = range.line_range(slice);
+            let shift = moved
+                .iter()
+                .find(|&&(first, last, _)| (first..=last).contains(&start))
+                .map_or(0, |&(_, _, shift)| shift);
+            let shift_pos = |pos: usize| (pos.saturating_add_signed(shift)).min(len_chars);
+            Range::new(shift_pos(range.anchor), shift_pos(range.head))
+        })
+        .collect();
+    doc.set_selection(view.id, Selection::new(ranges, selection.primary_index()));
 }
 
 fn move_lines_up(cx: &mut Context) {
@@ -8339,12 +9724,15 @@ fn extend_to_word(cx: &mut Context) {
     jump_to_word(cx, Movement::Extend)
 }
 
-fn jump_to_label(cx: &mut Context, labels: Vec<Range>, behaviour: Movement) {
+fn jump_to_label(cx: &mut Context, mut labels: Vec<Range>, behaviour: Movement) {
     let doc = doc!(cx.editor);
     let alphabet = &cx.editor.config().jump_label_alphabet;
-    if labels.is_empty() {
+    // An empty alphabet (`jump-label-alphabet = ""`) has no labels to show.
+    if labels.is_empty() || alphabet.is_empty() {
         return;
     }
+    // Two-char labels can only tell apart `alphabet.len()²` candidates.
+    labels.truncate(alphabet.len().saturating_mul(alphabet.len()));
     let alphabet_char = |i| {
         let mut res = Tendril::new();
         res.push(alphabet[i]);
@@ -8460,6 +9848,9 @@ fn jump_to_word(cx: &mut Context, behaviour: Movement) {
     // Calculate the jump candidates: ranges for any visible words with two or
     // more characters.
     let alphabet = &cx.editor.config().jump_label_alphabet;
+    if alphabet.is_empty() {
+        return;
+    }
     let jump_label_limit = alphabet.len() * alphabet.len();
     let mut words = Vec::with_capacity(jump_label_limit);
     let (view, doc) = current_ref!(cx.editor);
@@ -8584,16 +9975,77 @@ fn lsp_or_syntax_workspace_symbol_picker(cx: &mut Context) {
 }
 
 fn fold(cx: &mut Context) {
-    let command: MappableCommand = ":fold --all".parse().unwrap();
+    let command: MappableCommand = ":fold --all --auto".parse().unwrap();
     command.execute(cx);
 }
 
+/// Opens the folds at the cursors' lines (anywhere on the line a fold hangs from); without
+/// one there, the folds the selections overlap (`:unfold --auto`).
 fn unfold(cx: &mut Context) {
-    let command: MappableCommand = ":unfold --all".parse().unwrap();
+    unfold_at_cursors(cx, false)
+}
+
+/// Like [`unfold`], the folds inside them too (`z O`).
+fn unfold_recursive(cx: &mut Context) {
+    unfold_at_cursors(cx, true)
+}
+
+fn unfold_at_cursors(cx: &mut Context, recursive: bool) {
+    let (view, doc) = current!(cx.editor);
+    let lines = cursor_lines(doc, view);
+    let folds = folds_at_lines(doc, view, &lines, recursive);
+    if !folds.is_empty() {
+        doc.remove_folds(view, folds);
+        return;
+    }
+    let line = if recursive {
+        ":unfold --auto --recursive"
+    } else {
+        ":unfold --auto"
+    };
+    let command: MappableCommand = line.parse().unwrap();
     command.execute(cx);
 }
 
+fn fold_all(cx: &mut Context) {
+    let command: MappableCommand = ":fold --all --document --auto".parse().unwrap();
+    command.execute(cx);
+}
+
+fn unfold_all(cx: &mut Context) {
+    let command: MappableCommand = ":unfold --auto --document --recursive".parse().unwrap();
+    command.execute(cx);
+}
+
+fn fold_indent(cx: &mut Context) {
+    let command: MappableCommand = ":fold --indent".parse().unwrap();
+    command.execute(cx);
+}
+
+/// Opens the folds at the cursors' lines, or folds there (`z a`, `z Alt-f`): like Vim's `za`.
 fn toggle_fold(cx: &mut Context) {
+    let (view, doc) = current!(cx.editor);
+    let lines = cursor_lines(doc, view);
+    let folds = folds_at_lines(doc, view, &lines, false);
+    if !folds.is_empty() {
+        doc.remove_folds(view, folds);
+        return;
+    }
+    // a text object there, else the block of more indented lines
+    let loader = cx.editor.syn_loader.load();
+    let has_textobjects = doc
+        .syntax()
+        .is_some_and(|syntax| loader.textobject_query(syntax.root_language()).is_some());
+    drop(loader);
+    if has_textobjects {
+        toggle_textobject_fold(cx);
+    } else {
+        fold_indent(cx);
+    }
+}
+
+/// Folds the text object at the primary cursor, or opens its fold (what `z Alt-f` did).
+fn toggle_textobject_fold(cx: &mut Context) {
     use graphemes::ensure_grapheme_boundary_prev;
     use text_folding::{Fold, FoldObject};
 
@@ -8630,8 +10082,10 @@ fn toggle_fold(cx: &mut Context) {
             })
         })
     else {
-        cx.editor
-            .set_status("There is no text object at the cursor.");
+        // none there (a Go import block, say): what `z f` falls back to, the language
+        // server's folding range or the block of more indented lines
+        let command: MappableCommand = ":fold --all --auto".parse().unwrap();
+        command.execute(cx);
         return;
     };
 
@@ -8707,4 +10161,293 @@ fn toggle_fold(cx: &mut Context) {
 
     let new_fold = Fold::new_points(text, object, header, &target);
     doc.add_folds(view, vec![new_fold]);
+}
+
+/// The lines of the cursors of `view`.
+fn cursor_lines(doc: &Document, view: &View) -> Vec<usize> {
+    let text = doc.text().slice(..);
+    doc.selection(view.id)
+        .iter()
+        .map(|range| range.cursor_line(text))
+        .collect()
+}
+
+/// The folds of `view` at `lines`: those hanging from one of them (the line before the first
+/// they hide) or holding one; the outermost ones, unless `recursive` (then the ones inside
+/// them too). As start indices, for [`Document::remove_folds`].
+pub(crate) fn folds_at_lines(
+    doc: &Document,
+    view: &View,
+    lines: &[usize],
+    recursive: bool,
+) -> Vec<usize> {
+    let Some(container) = doc.fold_container(view.id) else {
+        return Vec::new();
+    };
+    let points = container.start_points();
+    // the outermost folds at the lines
+    let outer: Vec<(usize, usize)> = points
+        .iter()
+        .filter(|start| start.is_superest())
+        .map(|start| {
+            let fold = start.fold(container);
+            (fold.start.line.saturating_sub(1), fold.end.line)
+        })
+        .filter(|(header, last)| lines.iter().any(|line| header <= line && line <= last))
+        .collect();
+    points
+        .iter()
+        .enumerate()
+        .filter(|(_, start)| start.is_superest() || recursive)
+        .filter(|(_, start)| {
+            let fold = start.fold(container);
+            let (header, last) = (fold.start.line.saturating_sub(1), fold.end.line);
+            outer
+                .iter()
+                .any(|(outer_header, outer_last)| *outer_header <= header && last <= *outer_last)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Opens the folds at `line` of `view`, or folds the block of more indented lines starting
+/// there (a click in the fold column). Whether something changed.
+pub(crate) fn toggle_fold_at_line(editor: &mut Editor, view_id: ViewId, line: usize) -> bool {
+    use text_folding::{line_fold_points, FoldObject};
+    if !editor.tree.contains(view_id) {
+        return false;
+    }
+    let view = editor.tree.get(view_id);
+    let Some(doc) = editor.documents.get_mut(&view.doc) else {
+        return false;
+    };
+    let folds = folds_at_lines(doc, view, &[line], false);
+    if !folds.is_empty() {
+        doc.remove_folds(view, folds);
+        return true;
+    }
+    let text = doc.text().slice(..);
+    let tab_width = doc.tab_width();
+    if !helix_view::gutter::starts_block(text, line, tab_width) {
+        return false;
+    }
+    // the block: the lines after `line` more indented than it (blank ones in between)
+    let indent = |line: usize| -> Option<usize> {
+        let mut width = 0;
+        for ch in text.line(line).chars() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += tab_width.max(1) - width % tab_width.max(1),
+                '\n' | '\r' => return None,
+                _ => return Some(width),
+            }
+        }
+        None
+    };
+    let Some(own) = indent(line) else {
+        return false;
+    };
+    let mut last = line;
+    for next in line + 1..text.len_lines() {
+        match indent(next) {
+            Some(width) if width > own => last = next,
+            Some(_) => break,
+            None => {}
+        }
+    }
+    let Some(points) = line_fold_points(text, FoldObject::Indent, line, last) else {
+        return false;
+    };
+    doc.replace_folds(view, vec![points]);
+    true
+}
+
+#[cfg(test)]
+mod global_replace_tests {
+    use super::{replace_in_line, replace_in_line_bytes, replace_target_is_fresh};
+    use helix_view::DocumentId;
+
+    #[test]
+    fn replaces_in_lines_that_are_not_utf8() {
+        let m = matcher("caf", false);
+        // "café au lait" in Latin-1: é is the single byte 0xE9
+        let line = b"caf\xe9 au lait";
+        assert_eq!(
+            replace_in_line_bytes(&m, line, "th"),
+            Some((b"th\xe9 au lait".to_vec(), 1))
+        );
+        // the bytes around a match are kept as they are
+        let m = matcher("lait", false);
+        assert_eq!(
+            replace_in_line_bytes(&m, line, "milk"),
+            Some((b"caf\xe9 au milk".to_vec(), 1))
+        );
+    }
+
+    #[test]
+    fn line_numbers_of_a_changed_buffer_are_not_trusted() {
+        let id = DocumentId::default();
+        // searched in the buffer, which hasn't changed since
+        assert!(replace_target_is_fresh(
+            Some((id, 3, true)),
+            Some(Some((id, 3)))
+        ));
+        // the buffer was edited after the search
+        assert!(!replace_target_is_fresh(
+            Some((id, 4, true)),
+            Some(Some((id, 3)))
+        ));
+        // searched on disk, the buffer (opened since) holds what is on disk
+        assert!(replace_target_is_fresh(Some((id, 1, false)), Some(None)));
+        // searched on disk, but the buffer has unsaved edits
+        assert!(!replace_target_is_fresh(Some((id, 2, true)), Some(None)));
+        // a file that isn't open, searched on disk
+        assert!(replace_target_is_fresh(None, Some(None)));
+        // searched in a buffer that has been closed since
+        assert!(!replace_target_is_fresh(None, Some(Some((id, 3)))));
+        // results of two searches
+        assert!(!replace_target_is_fresh(None, None));
+    }
+    use grep_regex::RegexMatcherBuilder;
+
+    fn matcher(query: &str, smart_case: bool) -> grep_regex::RegexMatcher {
+        RegexMatcherBuilder::new()
+            .case_smart(smart_case)
+            .build(query)
+            .unwrap()
+    }
+
+    #[test]
+    fn replaces_every_match_in_the_line() {
+        let m = matcher("foo", false);
+        assert_eq!(
+            replace_in_line(&m, "foo bar foo", "baz"),
+            Some(("baz bar baz".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn expands_numbered_and_named_captures() {
+        let m = matcher(r"(?P<first>\w+)-(\w+)", false);
+        assert_eq!(
+            replace_in_line(&m, "ab-cd", "$2-${first}"),
+            Some(("cd-ab".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn dollar_dollar_is_a_literal_dollar_and_empty_deletes() {
+        let m = matcher("price", false);
+        assert_eq!(
+            replace_in_line(&m, "price", "$$5"),
+            Some(("$5".to_string(), 1))
+        );
+        assert_eq!(
+            replace_in_line(&m, "a price b", ""),
+            Some(("a  b".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn smart_case_follows_the_query() {
+        let insensitive = matcher("foo", true);
+        assert_eq!(
+            replace_in_line(&insensitive, "Foo", "x"),
+            Some(("x".to_string(), 1))
+        );
+        let sensitive = matcher("Foo", true);
+        assert_eq!(replace_in_line(&sensitive, "foo", "x"), None);
+    }
+
+    #[test]
+    fn no_match_is_none() {
+        let m = matcher("zzz", false);
+        assert_eq!(replace_in_line(&m, "foo", "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod global_search_selection_tests {
+    use super::selection_for_global_search_match;
+    use helix_core::Rope;
+
+    #[test]
+    fn selects_the_match_not_the_line() {
+        let text = Rope::from("hello search term world\n");
+        let line = text.line(0).to_string();
+        let start = super::chars_before(&line, line.find("search").unwrap());
+        let end = super::chars_before(&line, line.find(" term").unwrap());
+
+        let selection = selection_for_global_search_match(text.slice(..), 0, start, end).unwrap();
+        assert_eq!(selection.primary().fragment(text.slice(..)), "search");
+    }
+
+    #[test]
+    fn counts_chars_not_bytes() {
+        let text = Rope::from("日本語 match\nsecond\n");
+        let line = "日本語 match";
+        let start = super::chars_before(line, line.find("match").unwrap());
+        assert_eq!(start, 4);
+        let selection =
+            selection_for_global_search_match(text.slice(..), 0, start, start + "match".len())
+                .unwrap();
+        assert_eq!(selection.primary().fragment(text.slice(..)), "match");
+        let selection =
+            selection_for_global_search_match(text.slice(..), 1, 0, "second".len()).unwrap();
+        assert_eq!(selection.primary().fragment(text.slice(..)), "second");
+    }
+
+    #[test]
+    fn a_match_that_is_gone_is_not_a_selection() {
+        let text = Rope::from("short\n");
+        assert!(selection_for_global_search_match(text.slice(..), 5, 0, 1).is_none());
+        assert!(selection_for_global_search_match(text.slice(..), 0, 0, 99).is_none());
+        assert!(selection_for_global_search_match(text.slice(..), 0, 3, 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod select_all_textobject_tests {
+    use super::{select_all_paragraph_textobject_ranges, select_all_word_textobject_ranges};
+    use helix_core::{textobject::TextObject, Range, Rope};
+
+    fn fragments(text: &Rope, ranges: &[Range]) -> Vec<String> {
+        ranges
+            .iter()
+            .map(|range| range.fragment(text.slice(..)).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn every_word_once() {
+        let text = Rope::from("foo bar.baz qux");
+        let all = Range::new(0, text.len_chars());
+        let words =
+            select_all_word_textobject_ranges(text.slice(..), all, TextObject::Inside, false);
+        assert_eq!(fragments(&text, &words), ["foo", "bar", ".", "baz", "qux"]);
+    }
+
+    /// A WORD found from the whitespace after it ends where the search is: it must not be
+    /// taken again (which never moved on).
+    #[test]
+    fn every_long_word_once() {
+        let text = Rope::from("foo bar.baz  qux\n");
+        let all = Range::new(0, text.len_chars());
+        let inside =
+            select_all_word_textobject_ranges(text.slice(..), all, TextObject::Inside, true);
+        assert_eq!(fragments(&text, &inside), ["foo", "bar.baz", "qux"]);
+        let around =
+            select_all_word_textobject_ranges(text.slice(..), all, TextObject::Around, true);
+        // the last one takes the whitespace on its left, there is none on its right
+        assert_eq!(fragments(&text, &around), ["foo ", "bar.baz  ", "  qux"]);
+    }
+
+    #[test]
+    fn every_paragraph_once() {
+        let text = Rope::from("a\nb\n\nc\n\n\nd\n");
+        let all = Range::new(0, text.len_chars());
+        let inside =
+            select_all_paragraph_textobject_ranges(text.slice(..), all, TextObject::Inside);
+        assert_eq!(fragments(&text, &inside), ["a\nb\n", "c\n", "d\n"]);
+    }
 }

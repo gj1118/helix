@@ -511,7 +511,9 @@ impl FileTypeGlobMatcher {
     }
 }
 
-#[derive(Debug)]
+/// Cloning is cheap: tree-sitter trees are reference counted, so a clone shares them.
+/// That makes a snapshot to query on another thread.
+#[derive(Debug, Clone)]
 pub struct Syntax {
     inner: tree_house::Syntax,
 }
@@ -628,6 +630,9 @@ impl Syntax {
         )
     }
 
+    /// The rainbow highlights of the brackets in `range`. The range can be just the visible
+    /// part of the document: the scopes enclosing it are matched too, so the nesting levels
+    /// are the ones of the whole document.
     pub fn rainbow_highlights(
         &self,
         source: RopeSlice,
@@ -782,7 +787,7 @@ fn generate_edits(old_text: RopeSlice, changeset: &ChangeSet) -> Vec<InputEdit> 
 /// A set of "overlay" highlights and ranges they apply to.
 ///
 /// As overlays, the styles for the given `Highlight`s are merged on top of the syntax highlights.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayHighlights {
     /// All highlights use a single `Highlight`.
     ///
@@ -1115,6 +1120,29 @@ impl TextObjectQuery {
     pub fn query(&self) -> &Query {
         &self.query
     }
+
+    /// Whether a node captured as `capture_name` covers `byte_pos`, or `None` if the query has
+    /// no such capture.
+    pub fn capture_covers(
+        &self,
+        capture_name: &str,
+        node: &Node,
+        slice: RopeSlice,
+        byte_pos: u32,
+    ) -> Option<bool> {
+        let capture = self.query.get_capture(capture_name)?;
+        let mut cursor = InactiveQueryCursor::new(byte_pos..byte_pos + 1, TREE_SITTER_MATCH_LIMIT)
+            .execute_query(&self.query, node, RopeInput::new(slice));
+        while let Some(mat) = cursor.next_match() {
+            if mat
+                .nodes_for_capture(capture)
+                .any(|node| node.byte_range().contains(&byte_pos))
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
 }
 
 #[derive(Debug)]
@@ -1194,19 +1222,6 @@ fn pretty_print_tree_impl<W: fmt::Write>(
     Ok(())
 }
 
-/// Finds the child of `node` which contains the given byte range.
-pub fn child_for_byte_range<'a>(node: &Node<'a>, range: ops::Range<u32>) -> Option<Node<'a>> {
-    for child in node.children() {
-        let child_range = child.byte_range();
-
-        if range.start >= child_range.start && range.end <= child_range.end {
-            return Some(child);
-        }
-    }
-
-    None
-}
-
 #[derive(Debug)]
 pub struct RainbowQuery {
     query: Query,
@@ -1245,13 +1260,115 @@ impl RainbowQuery {
 }
 
 #[cfg(test)]
+mod incremental_tests;
+
+#[cfg(test)]
 mod test {
     use std::sync::LazyLock;
 
     use super::*;
     use crate::{Rope, Transaction};
 
+    /// The highlights and the injections of a language are compiled at the same time: each
+    /// still reports its own error, the injections' first, and both are there afterwards.
+    #[test]
+    fn the_queries_of_a_language_compile_and_report_their_errors() {
+        let grammar = get_language("rust")
+            .unwrap()
+            .expect("the Rust grammar is built");
+        let highlights = "(identifier) @variable\n(line_comment) @comment";
+        let injections =
+            "((line_comment) @injection.content (#set! injection.language \"comment\"))";
+        let locals = "(function_item) @local.scope";
+
+        let config = SyntaxConfig::new(grammar, highlights, injections, locals).unwrap();
+        let mut scopes = Vec::new();
+        config.configure(|scope| {
+            scopes.push(scope.to_string());
+            None
+        });
+        scopes.sort();
+        scopes.dedup();
+        assert_eq!(scopes, ["comment", "local.scope", "variable"]);
+
+        let error = |highlights: &str, injections: &str, locals: &str| {
+            SyntaxConfig::new(grammar, highlights, injections, locals)
+                .unwrap_err()
+                .to_string()
+        };
+        let bad_highlights = error("(no_such_node) @variable", injections, locals);
+        assert!(bad_highlights.contains("no_such_node"), "{bad_highlights}");
+        let bad_injections = error(highlights, "(neither_this) @injection.content", locals);
+        assert!(bad_injections.contains("neither_this"), "{bad_injections}");
+        let both = error(
+            "(no_such_node) @variable",
+            "(neither_this) @injection.content",
+            "",
+        );
+        assert!(both.contains("neither_this"), "{both}");
+        assert!(!both.contains("no_such_node"), "{both}");
+        let bad_locals = error(highlights, injections, "(nor_this) @local.scope");
+        assert!(bad_locals.contains("nor_this"), "{bad_locals}");
+    }
+
     static LOADER: LazyLock<Loader> = LazyLock::new(crate::config::default_lang_loader);
+
+    /// Rainbow highlights computed over a few lines are the ones of the whole document on
+    /// those lines: the enclosing scopes set the nesting level, also in an injection.
+    #[test]
+    fn rainbow_highlights_of_a_few_lines_match_the_whole_document() {
+        type Spans = Vec<(u32, ops::Range<usize>)>;
+        fn spans(highlights: OverlayHighlights) -> Spans {
+            let OverlayHighlights::Heterogenous { highlights } = highlights else {
+                unreachable!("rainbow highlights are heterogenous")
+            };
+            let spans = highlights
+                .into_iter()
+                .map(|(highlight, range)| (highlight.get(), range));
+            spans.collect()
+        }
+        fn on(spans: &Spans, lines: &ops::Range<usize>) -> Spans {
+            let mut spans = spans.clone();
+            spans.retain(|(_, range)| range.start < lines.end && range.end > lines.start);
+            spans
+        }
+
+        let rust = r#"impl Foo {
+    fn bar(&self, items: &[(u32, Vec<u8>)]) -> Option<u32> {
+        for (index, (key, bytes)) in items.iter().enumerate() {
+            if bytes.is_empty() {
+                let nested = vec![[1, 2], [3, (4 + key) as i32]];
+                println!("{:?} (not a bracket) {}", nested, index);
+            }
+        }
+        // a comment (with) [brackets]
+        Some(self.map(|x| { (x + 1) * 2 }))
+    }
+}
+"#;
+        let markdown = format!("# Title\n\nText (here).\n\n```rust\n{rust}```\n\nMore [text].\n");
+        for (language, source) in [("rust", rust.to_string()), ("markdown", markdown)] {
+            let text = Rope::from_str(&source);
+            let slice = text.slice(..);
+            let language = LOADER.language_for_name(language).unwrap();
+            let syntax = Syntax::new(slice, language, &LOADER).unwrap();
+            let whole = spans(syntax.rainbow_highlights(slice, 4, &LOADER, ..));
+            assert!(whole.len() > 20, "the brackets are highlighted");
+            for first in 0..text.len_lines() {
+                for height in [1, 3] {
+                    let last = (first + height).min(text.len_lines());
+                    let bytes = text.line_to_byte(first) as u32..text.line_to_byte(last) as u32;
+                    let chars = text.line_to_char(first)..text.line_to_char(last);
+                    let lines = spans(syntax.rainbow_highlights(slice, 4, &LOADER, bytes));
+                    assert_eq!(
+                        on(&lines, &chars),
+                        on(&whole, &chars),
+                        "lines {first}..{last}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_textobject_queries() {
@@ -1463,5 +1580,192 @@ mod test {
         let expected = 10..30;
 
         assert_eq!(result, expected);
+    }
+
+    /// Task tags in comments (`TODO:`, `FIXME:`, …) are captured per keyword
+    /// as `<severity>.<keyword>` by the injected `comment` grammar. Highlights
+    /// resolve to theme scopes by matching the capture with the longest
+    /// recognized scope name: when a theme only defines the plain severity
+    /// key, the tag inherits its style; otherwise the keyword-specific key
+    /// wins.
+    #[test]
+    fn test_comment_annotation_highlights() {
+        use HighlightEvent::{Push, Refresh};
+
+        fn winning_scope(loader: &Loader, scopes: &[String], source: &str, needle: &str) -> String {
+            let language = loader.language_for_name("rust").unwrap();
+            let rope = Rope::from_str(source);
+            let syntax = Syntax::new(rope.slice(..), language, loader).unwrap();
+            let mut highlighter = syntax.highlighter(rope.slice(..), loader, ..);
+            let mut active: Vec<Highlight> = Vec::new();
+            let mut start = 0u32;
+            let len = rope.len_bytes() as u32;
+            let mut spans = Vec::<(u32, u32, Highlight)>::new();
+            loop {
+                let offset = highlighter.next_event_offset();
+                let cursor = if offset == u32::MAX { len } else { offset };
+                if cursor > start {
+                    if let Some(&highlight) = active.last() {
+                        spans.push((start, cursor, highlight));
+                    }
+                }
+                if offset == u32::MAX {
+                    break;
+                }
+                let (event, highlights) = highlighter.advance();
+                let v: Vec<Highlight> = highlights.collect();
+                match event {
+                    Refresh => active = v,
+                    Push => active.extend(v),
+                }
+                start = offset;
+            }
+            let pos = source.find(needle).unwrap() as u32;
+            spans
+                .iter()
+                .find(|(start, end, _)| *start <= pos && pos < *end)
+                .map(|(_, _, highlight)| scopes[highlight.get() as usize].clone())
+                .unwrap()
+        }
+
+        let source = "// TODO: later\n// FIXME: now\n// HACK: gross\n// MARK: here\n// XYZZY: unrecognized\n";
+
+        // Without any `*.annotation` theme keys, tags inherit the styles of
+        // the plain severity keys.
+        let scopes = [
+            "comment", "constant", "ui.text", "error", "hint", "info", "warning",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+        let loader = crate::config::default_lang_loader();
+        loader.set_scopes(scopes.clone());
+        for (tag, expected) in [
+            ("TODO", "info"),
+            ("FIXME", "error"),
+            ("HACK", "warning"),
+            ("MARK", "hint"),
+            ("XYZZY", "ui.text"),
+        ] {
+            assert_eq!(
+                winning_scope(&loader, &scopes, source, tag),
+                expected,
+                "tag {tag}"
+            );
+        }
+
+        // With `<severity>.<keyword>` theme keys, the keyword keys win.
+        let scopes = scopes
+            .into_iter()
+            .chain([
+                "error.fixme".to_string(),
+                "hint.mark".to_string(),
+                "info.todo".to_string(),
+                "warning.hack".to_string(),
+            ])
+            .collect::<Vec<_>>();
+        let loader = crate::config::default_lang_loader();
+        loader.set_scopes(scopes.clone());
+        for (tag, expected) in [
+            ("TODO", "info.todo"),
+            ("FIXME", "error.fixme"),
+            ("HACK", "warning.hack"),
+            ("MARK", "hint.mark"),
+            ("XYZZY", "ui.text"),
+        ] {
+            assert_eq!(
+                winning_scope(&loader, &scopes, source, tag),
+                expected,
+                "tag {tag}"
+            );
+        }
+    }
+
+    /// Task tags (`TODO:`, `FIXME(user):`, bare `TODO`, …) are found in
+    /// comments through the `comment` grammar's tags query, the scan the tag
+    /// pickers run: per match a `@comment.tag` keyword capture (with its
+    /// optional `@comment.user` mention), for recognized tags only, and only
+    /// inside comments (words with a tag spelling elsewhere don't count, and
+    /// a bare hyphenated spelling is two words to the grammar). Written bare,
+    /// without a colon, only the classic markers count: other keywords are
+    /// often ordinary words (`PR`, `TEST`, `DEBUG`) and need the colon.
+    #[test]
+    fn test_comment_tag_query() {
+        let loader = crate::config::default_lang_loader();
+        let comment = loader.language_for_name("comment").unwrap();
+
+        let source = r#"// TODO: colonful
+// TODO bare
+Text with a standalone WARN word.
+// FIXME(user): needs a user
+// TO-DO: alias
+// TO-DO bare
+// XYZZY: unrecognized
+// FIXME bare
+// See the PR, the TEST target and DEBUG builds.
+// PR: colonful
+"#;
+        let rope = Rope::from_str(source);
+        let language = loader.language_for_name("rust").unwrap();
+        let syntax = Syntax::new(rope.slice(..), language, &loader).unwrap();
+
+        let text = rope.slice(..);
+        let mut tags_iter = syntax.tags(text, &loader, ..);
+        let query = &loader.tag_query(comment).unwrap().query;
+        let tag_capture = query.get_capture("comment.tag");
+        let user_capture = query.get_capture("comment.user");
+
+        let mut found = Vec::new();
+        while let Some(event) = tags_iter.next() {
+            let QueryMatchIterEvent::Match(matched) = event else {
+                continue;
+            };
+            // Matches of other languages' tags queries must not be
+            // mistaken for comment-tag captures.
+            if tags_iter.current_language() != comment {
+                continue;
+            }
+            let mut name_range = None::<std::ops::Range<u32>>;
+            let mut user_range = None::<std::ops::Range<u32>>;
+            for node in matched.nodes.iter() {
+                if Some(node.capture) == tag_capture {
+                    name_range = Some(node.node.byte_range());
+                } else if Some(node.capture) == user_capture {
+                    user_range = Some(node.node.byte_range());
+                }
+            }
+            let Some(name_range) = name_range else {
+                continue;
+            };
+            let (start, end) = (
+                text.byte_to_char(name_range.start as usize),
+                text.byte_to_char(name_range.end as usize),
+            );
+            let user = user_range.map(|range| {
+                let (start, end) = (
+                    text.byte_to_char(range.start as usize),
+                    text.byte_to_char(range.end as usize),
+                );
+                text.slice(start..end).to_string()
+            });
+            found.push((text.slice(start..end).to_string(), user));
+        }
+
+        assert_eq!(
+            found,
+            vec![
+                ("TODO".to_owned(), None),
+                // The bare keyword without a colon is a standalone "text" node
+                // of the grammar, like in the highlighting.
+                ("TODO".to_owned(), None),
+                ("FIXME".to_owned(), Some("user".to_owned())),
+                ("TO-DO".to_owned(), None),
+                ("FIXME".to_owned(), None),
+                // Bare `PR`, `TEST` and `DEBUG` are prose; with the colon,
+                // `PR:` is a tag.
+                ("PR".to_owned(), None),
+            ],
+            "the tags of the commented source"
+        );
     }
 }

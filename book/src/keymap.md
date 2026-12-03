@@ -3,6 +3,7 @@
 - [Normal mode](#normal-mode)
   - [Movement](#movement)
   - [Changes](#changes)
+    - [Case submode](#case-submode)
     - [Shell](#shell)
   - [Selection manipulation](#selection-manipulation)
   - [Search](#search)
@@ -64,6 +65,9 @@ Normal mode is the default mode when you launch helix. You can return to it from
 | `Ctrl-i`              | Jump forward on the jumplist                       | `jump_forward`              |
 | `Ctrl-o`              | Jump backward on the jumplist                      | `jump_backward`             |
 | `Ctrl-s`              | Save the current selection to the jumplist         | `save_selection`            |
+| `Alt-Z`               | Save the selections (all of them) under a register name, `^` without one (Kakoune's `Z`) | `save_selections` |
+| `Alt-z`               | Restore the saved selections, in their buffer, mapped through the edits made since (Kakoune's `z`) | `restore_selections` |
+| `Alt-m`               | Add the saved selections to the selections         | `add_saved_selections`      |
 
 ### Changes
 
@@ -71,16 +75,16 @@ Normal mode is the default mode when you launch helix. You can return to it from
 | -----       | -----------                                                          | -------                   |
 | `r`         | Replace with a character                                             | `replace`                 |
 | `R`         | Replace with yanked text                                             | `replace_with_yanked`     |
-| `~`         | Switch case of the selected text                                     | `switch_case`             |
-| `` ` ``     | Set the selected text to lower case                                  | `switch_to_lowercase`     |
-| `` Alt-` `` | Set the selected text to upper case                                  | `switch_to_uppercase`     |
+| `Alt-r`     | Replace every selection with typed text (repeat with `.`)            | `replace_selections_with_text` |
+| `~`         | Switch the case of each character of the selected text (aLTERNATE cASE) | `switch_to_alternate_case` |
+| `` ` ``     | Enter the [case submode](#case-submode)                              | N/A                       |
 | `i`         | Insert before selection                                              | `insert_mode`             |
 | `a`         | Insert after selection (append)                                      | `append_mode`             |
 | `I`         | Insert at the start of the line                                      | `insert_at_line_start`    |
 | `A`         | Insert at the end of the line                                        | `insert_at_line_end`      |
 | `o`         | Open new line below selection                                        | `open_below`              |
 | `O`         | Open new line above selection                                        | `open_above`              |
-| `.`         | Repeat last insert                                                   | N/A                       |
+| `.`         | Repeat last insert                                                   | `repeat_last_insert`      |
 | `u`         | Undo change                                                          | `undo`                    |
 | `U`         | Redo change                                                          | `redo`                    |
 | `Alt-u`     | Move backward in history                                             | `earlier`                 |
@@ -100,7 +104,27 @@ Normal mode is the default mode when you launch helix. You can return to it from
 | `Ctrl-x`    | Decrement object (number) under cursor                               | `decrement`               |
 | `Q`         | Start/stop macro recording to the selected register (experimental)   | `record_macro`            |
 | `q`         | Play back a recorded macro from the selected register (experimental) | `replay_macro`            |
+| `Alt-q`     | Add the current location to the [quicklist](./quicklist.md)          | `add_to_quicklist`        |
 | `Ctrl-z`    | Suspend Helix and return to the shell (resume with `fg`)             | `suspend`                 |
+
+#### Case submode
+
+Accessed by typing `` ` `` in [normal mode](#normal-mode). Converts the selected text.
+
+| Key | Converts to                 | Command                    |
+| --- | ---                         | ---                        |
+| `a` | aLTERNATE cASE (switch case) | `switch_to_alternate_case` |
+| `l` | lower case                  | `switch_to_lowercase`      |
+| `u` | UPPER CASE                  | `switch_to_uppercase`      |
+| `p` | PascalCase                  | `switch_to_pascal_case`    |
+| `c` | camelCase                   | `switch_to_camel_case`     |
+| `t` | Title Case                  | `switch_to_title_case`     |
+| `S` | Sentence case               | `switch_to_sentence_case`  |
+| `s` | snake_case                  | `switch_to_snake_case`     |
+| `k` | kebab-case                  | `switch_to_kebab_case`     |
+
+Upstream Helix binds `` ` `` to lower case and `` Alt-` `` to upper case; here they are
+`` `l `` and `` `u ``, and `` Alt-` `` is unbound.
 
 #### Shell
 
@@ -206,6 +230,15 @@ useful when you're simply looking over text and not actively editing it.
 | `Ctrl-b`, `PageUp`   | Move page up                                              | `page_up`               |
 | `Ctrl-u`             | Move cursor and page half page up                         | `page_cursor_half_up`   |
 | `Ctrl-d`             | Move cursor and page half page down                       | `page_cursor_half_down` |
+| `f`                  | Fold the text object under the cursor (without text objects: the folding range or indented block) | `fold` |
+| `o`, `F`             | Open the fold of the cursor's line (anywhere on it)       | `unfold`                |
+| `O`                  | Open it and the folds inside it                           | `unfold_recursive`      |
+| `a`, `Alt-f`         | Open the fold of the cursor's line, or fold there         | `toggle_fold`           |
+| `i`                  | Fold the block of more indented lines the cursor is in    | `fold_indent`           |
+| `M`                  | Fold everything in the document                           | `fold_all`              |
+| `R`                  | Unfold everything                                         | `unfold_all`            |
+
+See [Folding text objects](./textobjects.md#folding-text-objects).
 
 #### Goto mode
 
@@ -237,6 +270,8 @@ Jumps to various locations.
 | `n`   | Go to next buffer                                | `goto_next_buffer`         |
 | `p`   | Go to previous buffer                            | `goto_previous_buffer`     |
 | `.`   | Go to last modification in current file          | `goto_last_modification`   |
+| `;`   | Go to an older change (the changelist, Vim's `g;`) | `goto_older_change`        |
+| `,`   | Go to a newer change (the changelist, Vim's `g,`)  | `goto_newer_change`        |
 | `j`   | Move down textual (instead of visual) line       | `move_line_down`           |
 | `k`   | Move up textual (instead of visual) line         | `move_line_up`             |
 | `w`   | Show labels at each word and select the word that belongs to the entered labels | `goto_word` |
@@ -253,8 +288,15 @@ Please refer to the relevant sections for detailed explanations about [surround]
 | `s` `<char>`     | Surround current selection with `<char>`        | `surround_add`             |
 | `r` `<from><to>` | Replace surround character `<from>` with `<to>` | `surround_replace`         |
 | `d` `<char>`     | Delete surround character `<char>`              | `surround_delete`          |
-| `a` `<object>`   | Select around textobject                        | `select_textobject_around` |
-| `i` `<object>`   | Select inside textobject                        | `select_textobject_inner`  |
+| `a` `<object>`   | Select around textobject                        | `select_textobject_around_*` (a submode) |
+| `i` `<object>`   | Select inside textobject                        | `select_textobject_inside_*` (a submode) |
+| `A` `<object>`   | Select all textobjects around selections        | `select_all_textobjects_around` |
+| `I` `<object>`   | Select all textobjects inside selections        | `select_all_textobjects_inner`  |
+
+`mi` and `ma` are submodes: each textobject key runs its own command
+(`select_textobject_inside_function`, `select_textobject_around_word`, ...), so they can be
+remapped one by one. Any key that is not a textobject (`(`, `"`, ...) selects inside or around
+that pair, see [textobjects](./textobjects.md).
 
 TODO: Mappings for selecting syntax nodes (a superset of `[`).
 
@@ -272,10 +314,10 @@ This layer is similar to Vim keybindings as Kakoune does not support windows.
 | `t`, `Ctrl-t`          | Transpose the two adjacent splits                    | `transpose_view`  |
 | `f`                    | Go to files/URLs in selections in horizontal splits  | `goto_file_hsplit`|
 | `F`                    | Go to files/URLs in selections in vertical splits    | `goto_file_vsplit`|
-| `h`, `Ctrl-h`, `Left`  | Move to left split                                   | `jump_view_left`  |
-| `j`, `Ctrl-j`, `Down`  | Move to split below                                  | `jump_view_down`  |
+| `h`, `Ctrl-h`, `Left`  | Move to left split (or the explorer pinned on the left) | `jump_view_left`  |
+| `j`, `Ctrl-j`, `Down`  | Move to split below (or the quickfix panel)          | `jump_view_down`  |
 | `k`, `Ctrl-k`, `Up`    | Move to split above                                  | `jump_view_up`    |
-| `l`, `Ctrl-l`, `Right` | Move to right split                                  | `jump_view_right` |
+| `l`, `Ctrl-l`, `Right` | Move to right split (or the explorer pinned on the right) | `jump_view_right` |
 | `q`, `Ctrl-q`          | Close current window                                 | `wclose`          |
 | `o`, `Ctrl-o`          | Only keep the current window, closing all the others | `wonly`           |
 | `H`, `Shift-Left`      | Swap window to the left                              | `swap_view_left`  |
@@ -284,6 +326,36 @@ This layer is similar to Vim keybindings as Kakoune does not support windows.
 | `L`, `Shift-Right`     | Swap window to the right                             | `swap_view_right` |
 | `ns`, `nCtrl-s`        | New horizontal split with a scratch buffer           | `hsplit_new`      |
 | `nv`, `nCtrl-v`        | New vertical split with a scratch buffer             | `vsplit_new`      |
+| `x`                    | Move focus to the [explorer](./editor.md#editorexplorer-section), opening it if hidden | `explorer_focus` |
+| `T`                    | Open the current buffer in a new [tab page](#tab-pages) | `tab_new`         |
+| `X`                    | Close the tab page (its windows)                     | `tab_close`       |
+| `]`                    | Show the next tab page (a count goes that many on)   | `tab_next`        |
+| `[`                    | Show the previous tab page                           | `tab_previous`    |
+
+#### Tab pages
+
+A tab page is a layout of windows of its own, like Vim's: one tab for the code, another for a
+diff review or the tests, each with its own splits and focused window. While there is more than
+one, a tab line on the top row shows them: each tab's number, the file of its focused window, and
+`+N` for its other windows. Click a tab to show it.
+
+| Command | Action |
+| --- | --- |
+| `:tab-new [file]` (`:tabnew`, `:tabe`) | Open a new tab page with the file, or an empty buffer |
+| `:tab-close` (`:tabc`) | Close the tab page shown, with its windows (not the last one) |
+| `:tab-only` (`:tabo`) | Close every other tab page |
+| `:tab-next [N]` (`:tabn`) | Show the next tab page, or tab page N |
+| `:tab-previous [N]` (`:tabp`) | Show the previous tab page (N back) |
+| `:tab-move [N]` | Move the tab page shown to position N (the end without N) |
+
+Buffers are shared by all tab pages, but the bufferline of each tab lists its own: the buffers
+opened or shown in it (`[editor.bufferline] scope`, see [editor](./editor.md#editorbufferline-section);
+`scope = "global"` lists every buffer in every tab). `gn` / `gp` and `Space b` go through the
+same ones. A buffer can be shown in windows of several tabs, and
+closing a buffer closes the windows of every tab that show only it. Closing a tab's last window
+(`:q`, `Ctrl-w q`) closes the tab; quitting Helix (`:qa`) closes the windows of every tab. The
+tab line is styled with `ui.tabline`, `ui.tabline.active` and `ui.tabline.background`, and
+takes the buffer line's styles when the theme has none.
 
 #### Space mode
 
@@ -295,22 +367,27 @@ This layer is a kludge of mappings, mostly pickers.
 | -----   | -----------                                                             | -------                                    |
 | `f`     | Open file picker at LSP workspace root                                  | `file_picker`                              |
 | `F`     | Open file picker at current working directory                           | `file_picker_in_current_directory`         |
+| `O`     | Open the [recent file picker](./pickers.md#recent-files) ("oldfiles")   | `recent_picker`                            |
 | `e`     | Open file explorer at LSP workspace root                                | `file_explorer`                            |
 | `E`     | Open file explorer at the opened file's directory                       | `file_explorer_in_current_buffer_directory`|
-| `x`     | Toggle the explorer file tree panel                                     | `explorer_toggle`                          |
-| `X`     | Toggle the explorer as a floating window                                | `explorer_float_toggle`                    |
+| `x`     | Toggle the explorer on the side set in the config                       | `explorer`                                 |
+| `X`     | Toggle the explorer as a floating window                                | `explorer_float`                           |
 | `b`     | Open buffer picker                                                      | `buffer_picker`                            |
 | `j`     | Open jumplist picker                                                    | `jumplist_picker`                          |
 | `g`     | Open changed file picker                                                | `changed_file_picker`                      |
-| `G`     | Debug (experimental)                                                    | N/A                                        |
+| `G`     | [Debug](./debugging.md) (experimental)                                  | N/A                                        |
 | `k`     | Show documentation for item under cursor in a [popup](#popup) (**LSP**) | `hover`                                    |
 | `K`     | Go to documentation for item under cursor in a new buffer (**LSP**)      | `goto_hover`                                    |
 | `s`     | Open document symbol picker (**LSP** or **TS**)                         | `lsp_or_syntax_symbol_picker`              |
 | `S`     | Open workspace symbol picker (**LSP** or **TS**)                        | `lsp_or_syntax_workspace_symbol_picker`    |
 | `d`     | Open document diagnostics picker (**LSP**)                              | `diagnostics_picker`                       |
 | `D`     | Open workspace diagnostics picker (**LSP**)                             | `workspace_diagnostics_picker`             |
+| `t`     | Open task-tag picker (**TS**)                                           | `todos_picker`                             |
+| `T`     | Open workspace task-tag picker (**TS**)                                 | `workspace_todos_picker`                   |
 | `r`     | Rename symbol (**LSP**)                                                 | `rename_symbol`                            |
 | `a`     | Apply code action (**LSP**)                                             | `code_action`                              |
+| `A`     | Run a code lens of the current line (**LSP**, needs `display-code-lenses`) | `code_lens`                             |
+| `o`     | Pick a code lens of the file to run (**LSP**, needs `display-code-lenses`) | `code_lens_picker`                      |
 | `h`     | Select symbol references (**LSP**)                                      | `select_references_to_symbol_under_cursor` |
 | `'`     | Open last fuzzy picker                                                  | `last_picker`                              |
 | `w`     | Enter [window mode](#window-mode)                                       | N/A                                        |
@@ -325,21 +402,53 @@ This layer is a kludge of mappings, mostly pickers.
 | `/`     | Global search in workspace folder                                       | `global_search`                            |
 | `?`     | Open command palette                                                    | `command_palette`                          |
 | `B`     | Show blame for the current line                                         | `blame_line`                             |
+| `i`     | Open the snippet picker (see [Snippets](./snippets.md))                 | `snippet_picker`                         |
+| `q`     | Open the quicklist picker (see [Quicklist](./quicklist.md))             | `quicklist_picker`                       |
+| `Alt-q` | Open the location list of the window (see [Location lists](./quicklist.md#location-lists))| `location_list_picker`                   |
+| `u`     | Show the undo tree (see [below](#undo-tree))                            | `undo_tree`                              |
+
+#### Undo tree
+
+`Space u` (or `:undo-tree`) lists every revision of the buffer in a picker (in the
+[quickfix panel](./quicklist.md#quickfix-panel) when `[editor.quickfix] enable` is on), including the
+branches that `u` and `U` can no longer reach (edits made after an undo leave the undone ones
+on a branch of their own). The rows are in the order of the tree: the first is the text
+before any edit (`original`); each other is a revision, with what it changed (`+2 −1 lines`,
+`+5` chars), the start of the text it added and how long ago. Branches left behind are
+indented under the revision they started from (`├─`); the revision `U` goes to continues in
+the same column. `●` marks the revision the buffer shows, `saved` the one last written. The
+cursor starts on the revision shown.
+
+The preview shows the buffer's text at the revision under the cursor, at the lines it
+changed (highlighted); the buffer itself does not change while you look. The picker's keys
+apply: `Up`/`Down` (`j`/`k` in the quickfix panel) move, typing filters the revisions by
+what they changed (`original`, `#12`, a word they added), `Enter` turns the buffer into the
+revision under the cursor, `Esc` closes without changing anything.
+
+Going to an older revision is not an edit: the history keeps every branch, so `u`, `U` and
+the tree still reach the others. With [persistent undo](./editor.md#persistent-undo) the
+tree also holds the edits of earlier sessions.
+
+For the full commit behind a line, run `:blame` (or bind `blame_details`): a popup
+shows the full commit ID, author name and email, date and commit message. `y` copies
+the commit ID, `Y` the commit message, `Ctrl-d`/`Ctrl-u` scroll and `Esc` closes it.
+Lines with uncommitted changes report "Not committed yet".
 
 > 💡 Global search displays results in a fuzzy picker, use `Space + '` to bring it back up after opening a file.
 
 ##### Popup
 
-Displays documentation for item under cursor. Remapping currently not supported.
+Displays documentation for item under cursor. Remap its keys in `[keys.popup]` (see [Remapping](./remapping.md#keys-of-pickers-menus-popups-and-prompts)).
 
 | Key      | Description |
 | ----     | ----------- |
 | `Ctrl-u` | Scroll up   |
 | `Ctrl-d` | Scroll down |
+| `Alt-p`, `Alt-n` | The hover of the previous / next language server, when several answered |
 
 ##### Completion Menu
 
-Displays documentation for the selected completion item. Remapping currently not supported.
+Displays documentation for the selected completion item. Remap its keys in `[keys.menu]` (see [Remapping](./remapping.md#keys-of-pickers-menus-popups-and-prompts)).
 
 | Key                         | Description                      |
 | ----                        | -----------                      |
@@ -352,7 +461,8 @@ Any other keypresses result in the completion being accepted.
 
 ##### Signature-help Popup
 
-Displays the signature of the selected completion item. Remapping currently not supported.
+Displays the signature of the selected completion item. Remap its keys in `[keys.popup]`
+(the `previous` and `next` actions, see [Remapping](./remapping.md#keys-of-pickers-menus-popups-and-prompts)).
 
 | Key     | Description        |
 | ----    | -----------        |
@@ -387,10 +497,55 @@ These mappings are in the style of [vim-unimpaired](https://github.com/tpope/vim
 | `[g`     | Go to previous change                        | `goto_prev_change`      |
 | `]G`     | Go to last change                            | `goto_last_change`      |
 | `[G`     | Go to first change                           | `goto_first_change`     |
-| `[x`     | Go to next (X)HTML element                   | `goto_next_xml_element` |
-| `]x`     | Go to previous (X)HTML element               | `goto_prev_xml_element` |
+| `]x`     | Go to next (X)HTML element (**TS**)          | `goto_next_xml_element` |
+| `[x`     | Go to previous (X)HTML element (**TS**)      | `goto_prev_xml_element` |
 | `]Space` | Add newline below                            | `add_newline_below`     |
 | `[Space` | Add newline above                            | `add_newline_above`     |
+| `]` `<char>` | Select inside the next `<char>` pair (`](`, `]"`, ...), with a count the n-th one | `select_textobject_inside_next_pair` |
+| `[` `<char>` | Select inside the previous `<char>` pair        | `select_textobject_inside_prev_pair` |
+| `]q`     | Go to the next quicklist entry (of the [quickfix panel](./quicklist.md#quickfix-panel) while it is shown) | `quicklist_next`        |
+| `[q`     | Go to the previous quicklist entry (of the quickfix panel while it is shown) | `quicklist_prev`        |
+| `]l`     | Go to the next quicklist entry in this file  | `quicklist_next_in_file` |
+| `]L`     | Go to the next entry of the window's [location list](./quicklist.md#location-lists)| `location_list_next`     |
+| `[l`     | Go to the previous quicklist entry in this file | `quicklist_prev_in_file` |
+| `[L`     | Go to the previous entry of the window's location list| `location_list_prev`     |
+
+## Fork-specific keys
+
+These keys are added by this fork of Helix. Like any other key, they can be changed in the
+keymap (see [Remapping](./remapping.md)).
+
+| Key | Mode | Command | Action |
+| --- | --- | --- | --- |
+| `Space x` | normal | `explorer` | Show the explorer on the side set by `[editor.explorer] side` and focus it, or hide it when it is open |
+| `Space X` | normal | `explorer_float` | Show the explorer as a floating window, or hide it when it is one |
+| `C-h` | normal | `explorer_focus` | Move keyboard focus to the explorer, whatever side it is on (opens it if hidden) |
+| `C-l` | normal | `explorer_blur` | Move keyboard focus back to the buffer (from the explorer or the quickfix panel) |
+| `Space Q` | normal | `quickfix` | Show the quickfix panel with the focus, or hide it when it is open |
+| `C-j` | normal | `move_lines_down` | Move the selected lines down |
+| `C-k` | normal | `move_lines_up` | Move the selected lines up |
+| `Space l` | normal | `local_search_grep` | Search the current buffer for text (grep-style) |
+| `Space L` | normal | `local_search_fuzzy` | Fuzzy search the current buffer |
+| `Space B` | normal | `blame_line` | Show the git blame of the current line in the statusline |
+| `Space K` | normal | `goto_hover` | Show hover documentation in a scratch buffer |
+| `Alt w h/j/k/l` | normal | `shrink_buffer_width`, … | Resize the window (see [Window resizing](./editor.md#window-resizing-and-focus-mode)) |
+| `Alt w f` | normal | `toggle_focus_window` | Toggle focus mode |
+| `Alt W` | normal | | Enter sticky resize mode |
+| `Alt-r` | normal | `replace_selections_with_text` | Replace every selection with typed text |
+| `` ` `` … | normal | `switch_to_*_case` | The [case submode](#case-submode) |
+| `Alt-q` | normal | `add_to_quicklist` | Add the location to the [quicklist](./quicklist.md) |
+| `]q` `[q` `]l` `[l`, `Space q` | normal | `quicklist_*` | Walk and pick the quicklist |
+| `z f`, `z o`/`z F`, `z O`, `z a`/`z Alt-f`, `z i`, `z M`, `z R` | normal | `fold`, `unfold`, `unfold_recursive`, `toggle_fold`, `fold_indent`, `fold_all`, `unfold_all` | [Folding](./textobjects.md#folding-text-objects) |
+| `] <char>`, `[ <char>` | normal | `select_textobject_inside_next_pair`, `..._prev_pair` | Select inside the next / previous pair |
+| `Space A`, `Space o` | normal | `code_lens`, `code_lens_picker` | [Code lenses](./lsp.md#code-lenses) |
+| `Space i` | normal | `snippet_picker` | [Snippets](./snippets.md) |
+| `Space G b` | normal | `dap_toggle_breakpoints` | Toggle breakpoints on the lines of all cursors |
+| `Space G s s` | normal | `dap_switch_session` | Pick a [debug session](./debugging.md#several-sessions) |
+
+Inside the explorer panel, `x` cuts the entry under the cursor (or the marked entries), `m`
+marks entries to work on several at once, and `Esc` gives the keyboard back to the editor. See
+[the explorer keys](./editor.md#editorexplorer-section) for the full list; all of them can be
+changed in [`[keys.explorer]`](./remapping.md#keys-of-pickers-menus-popups-and-prompts).
 
 ## Insert mode
 
@@ -468,7 +623,7 @@ you to selectively add search terms to your selections.
 
 ## Picker
 
-Keys to use within picker. Remapping currently not supported.
+Keys to use within picker. Remap them in `[keys.picker]` (see [Remapping](./remapping.md#keys-of-pickers-menus-popups-and-prompts)).
 See the documentation page on [pickers](./pickers.md) for more info.
 [Prompt](#prompt) keybinds also work in pickers, except where they conflict with picker keybinds.
 
@@ -485,11 +640,66 @@ See the documentation page on [pickers](./pickers.md) for more info.
 | `Ctrl-s`                     | Open horizontally                                          |
 | `Ctrl-v`                     | Open vertically                                            |
 | `Ctrl-t`                     | Toggle preview                                             |
+| `Ctrl-q`                     | Copy the matched locations into the [quicklist](./quicklist.md) |
+| `Alt-q`                      | Copy the matched locations into the window's [location list](./quicklist.md#location-lists)|
 | `PageUp`                     | Scroll the preview up a page (page up the list when no preview is shown)   |
 | `PageDown`                   | Scroll the preview down a page (page down the list when no preview is shown) |
 | `Alt-k`, `Shift-Up`          | Scroll the preview up a line                              |
 | `Alt-j`, `Shift-Down`        | Scroll the preview down a line                            |
+| `Alt-r`                      | In global search: show the replacement, or move between it and the query (see [Replacing from global search](./pickers.md#replacing-from-global-search)) |
+| `Alt-a`, `Ctrl-Enter`        | In global search: replace every result                     |
 | `Escape`, `Ctrl-c`           | Close picker                                               |
+
+The keys a picker has of its own (the changed files' `Alt-s`, the file explorer's `Alt-n`, ...)
+have tables of their own: `[keys.changed-files]`, `[keys.stashes]`, `[keys.git-history]`,
+`[keys.file-explorer]` and `[keys.quicklist]`.
+
+### Changed Files
+
+The changed file picker (`Space-g`) shows one row per changed file with separate
+`staged` and `unstaged` columns, and follows changes made while it is open.
+The staged column and the actions below run the `git` executable, so they
+need a [trusted workspace](./workspace-trust.md); otherwise the picker falls
+back to the built-in listing, which only has the unstaged column.
+
+| Key                          | Description                                                |
+| -----                        | -------------                                              |
+| `Alt-s`                      | Stage the selected file (both sides of a rename)           |
+| `Alt-u`                      | Unstage the selected file                                  |
+| `Alt-z`                      | Stash all changes, untracked files included (asks first)   |
+| `Alt-l`                      | Browse the stashes                                         |
+| `Alt-c`                      | Commit what is staged: write the message (see [Diffs](./diff.md#committing)) |
+| `Enter`                      | Open the file: its [diff](./diff.md#reviewing-changed-files) against git, the other changed files after it with `]f` (or the file itself, with `[editor.diff] open-changed-files-in-diff = false`) |
+
+The stash picker is also available as the `git_stash_picker` command, which can
+be bound to a key. In it, `Enter` and `Alt-s` apply the selected stash and
+`Alt-i` applies it restoring the index as well. Applying asks for confirmation,
+needs all buffers to be saved, and keeps the stash.
+
+### Git history
+
+Browse history without checking anything out; diffs and old versions open in
+scratch buffers and nothing touches the working tree or the index. These need
+the `git` executable and a [trusted workspace](./workspace-trust.md), and have no
+default key: run them as commands, from the command palette, or bind them.
+
+| Command | Description |
+| ------- | ----------- |
+| `:file-history` (`git_file_history`) | Commits that changed the current file, following renames |
+| `:git-history`, `:vcs-history` (`git_history`) | Commits leading to `HEAD`, then the files each one changed |
+| `:restore-change` (`restore_change`) | Replace every hunk touched by the selections with its `HEAD` version |
+
+In the commit pickers `Enter` (and `Ctrl-s` / `Ctrl-v` for splits) opens the
+commit's diff for the file in a scratch buffer named like `a.txt @ 1a2b3c4d [diff]`;
+in repository history it first lists the commit's files, and `Alt-h` goes back to the
+commits. `Alt-o` opens the file as it was at that commit (highlighted by its file
+name), and `Alt-y` copies the commit hash. Merge commits are shown against their
+first parent. Up to 5000 commits are loaded per picker.
+
+History buffers are scratch buffers marked `[readonly]`; Helix has no read-only
+mode, so they can still be edited, but they have no file to save to.
+
+`:restore-change` leaves the file unsaved and the index alone; undo it with `u`.
 
 ### File Explorer
 
@@ -505,7 +715,7 @@ There are additional keys accessible when using the File Explorer (`Space-e` and
 
 ## Prompt
 
-Keys to use within prompt, Remapping currently not supported.
+Keys to use within prompt. Remap them in `[keys.prompt]` (see [Remapping](./remapping.md#keys-of-pickers-menus-popups-and-prompts)).
 
 | Key                                         | Description                                                             |
 | -----                                       | -------------                                                           |

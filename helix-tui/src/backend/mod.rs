@@ -40,6 +40,12 @@ pub trait Backend {
     fn show_cursor(&mut self, kind: CursorKind) -> Result<(), io::Error>;
     /// Sets the cursor to the given position
     fn set_cursor(&mut self, x: u16, y: u16) -> Result<(), io::Error>;
+    /// Replaces the secondary cursors the terminal draws besides the main one, at the given
+    /// zero-based `(x, y)` cells (kitty's multiple cursors protocol); an empty slice removes them.
+    /// Backends without such a protocol ignore this.
+    fn set_multiple_cursors(&mut self, _cursors: &[(u16, u16)]) -> Result<(), io::Error> {
+        Ok(())
+    }
     /// Clears the terminal
     fn clear(&mut self) -> Result<(), io::Error>;
     /// Begins a synchronized-output frame (if the terminal supports it), so the
@@ -61,5 +67,34 @@ pub trait Backend {
     /// the default does nothing.
     fn set_pointer_shape(&mut self, _name: &str) -> io::Result<()> {
         Ok(())
+    }
+    /// Saves the terminal's window title on its title stack (`XTPUSHTITLE`), so that
+    /// [`Backend::pop_title`] can bring it back. Terminals without a title stack ignore it; the
+    /// default does nothing.
+    fn push_title(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Sets the terminal's window title (OSC 2). The default does nothing.
+    fn set_title(&mut self, _title: &str) -> io::Result<()> {
+        Ok(())
+    }
+    /// Restores the window title saved by [`Backend::push_title`] (`XTPOPTITLE`). The default
+    /// does nothing.
+    fn pop_title(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Writes bytes for the terminal as they are (a graphics protocol), with the cursor at
+    /// the given cell. The default does nothing.
+    fn write_raw(&mut self, _x: u16, _y: u16, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    /// The size of a cell in pixels, if the terminal reports it.
+    fn cell_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// Whether the terminal answered that it shows images with the kitty graphics protocol
+    /// (asked when [`Config::query_kitty_graphics`](crate::terminal::Config)).
+    fn supports_kitty_graphics(&self) -> bool {
+        false
     }
 }

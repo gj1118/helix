@@ -42,7 +42,8 @@ use helix_core::{
     indent::{auto_detect_indent_style, IndentStyle},
     line_ending::auto_detect_line_ending,
     syntax::{self, config::LanguageConfiguration},
-    ChangeSet, Diagnostic, LineEnding, Range, Rope, RopeBuilder, Selection, Syntax, Transaction,
+    ChangeSet, Diagnostic, LineEnding, Range, Rope, RopeBuilder, RopeSlice, Selection, Syntax,
+    Transaction,
 };
 
 use crate::{
@@ -123,6 +124,143 @@ pub struct DocumentSavedEvent {
 }
 
 pub type DocumentSavedEventResult = Result<DocumentSavedEvent, anyhow::Error>;
+
+/// A sign a plugin put in the gutter (`buffer:set_signs`): drawn in the diagnostics column on
+/// lines without a diagnostic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginSign {
+    pub plugin: String,
+    /// The line (0-based).
+    pub line: usize,
+    /// One cell wide.
+    pub text: String,
+    /// A theme key, under `style`.
+    pub scope: Option<String>,
+    pub style: crate::graphics::Style,
+}
+
+/// A gutter column of a plugin (`buffer:set_gutter`): drawn before or after the configured
+/// gutters of every window showing the buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginGutter {
+    pub plugin: String,
+    /// The plugin's name for it (set again to change it).
+    pub id: String,
+    /// In cells, 1 at least.
+    pub width: usize,
+    /// Before the configured gutters (`false`: after them, next to the text).
+    pub left: bool,
+    /// Lower first among the columns of the same side.
+    pub priority: i64,
+    /// By line.
+    pub cells: Vec<PluginGutterCell>,
+}
+
+/// What a plugin's gutter column shows on a line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginGutterCell {
+    /// The line (0-based).
+    pub line: usize,
+    /// At most the column's width.
+    pub text: String,
+    /// A theme key, under `style`.
+    pub scope: Option<String>,
+    pub style: crate::graphics::Style,
+}
+
+/// Text a plugin draws over the blank cells of a line (`buffer:set_overlays`): its
+/// indentation, or after its end. The text of the line is never covered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginOverlay {
+    pub plugin: String,
+    /// The line (0-based).
+    pub line: usize,
+    /// The column of its first cell, counted like the cursor's (tabs expanded).
+    pub col: usize,
+    pub text: String,
+    /// The rows of a soft-wrapped line it is drawn on.
+    pub rows: OverlayRows,
+    /// A theme key, under `style`.
+    pub scope: Option<String>,
+    pub style: crate::graphics::Style,
+}
+
+/// The rows of a soft-wrapped line a [`PluginOverlay`] is drawn on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlayRows {
+    /// The first row (the only one of a line that is not wrapped).
+    #[default]
+    First,
+    /// The rows the line is wrapped onto, not the first.
+    Wrapped,
+    /// All of them.
+    All,
+}
+
+impl OverlayRows {
+    /// Whether it is drawn on the first row of a line (`first`), or on the others.
+    pub fn on(self, first: bool) -> bool {
+        match self {
+            Self::First => first,
+            Self::Wrapped => !first,
+            Self::All => true,
+        }
+    }
+}
+
+/// A style a plugin gives the line numbers of some lines (`buffer:set_line_number_styles`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginLineNumberStyle {
+    pub plugin: String,
+    /// The lines (0-based, both included).
+    pub first: usize,
+    pub last: usize,
+    /// A theme key, under `style`.
+    pub scope: Option<String>,
+    pub style: crate::graphics::Style,
+}
+
+/// A mark a plugin puts on the scrollbar (`buffer:set_scrollbar_marks`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginScrollbarMark {
+    pub plugin: String,
+    /// The line (0-based).
+    pub line: usize,
+    /// Its type: its text, priority and colour unless given here.
+    pub kind: crate::scrollbar::MarkType,
+    /// The level of its type's text (1 the first).
+    pub level: usize,
+    pub text: Option<String>,
+    /// A theme key, under `style`.
+    pub scope: Option<String>,
+    pub style: Option<crate::graphics::Style>,
+}
+
+/// A range a plugin highlights with a theme key (`buffer:set_highlights`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginHighlight {
+    pub plugin: String,
+    /// Char indices.
+    pub from: usize,
+    pub to: usize,
+    pub scope: String,
+}
+
+/// The context of the error of a failed save: which document, written to which path.
+/// Displayed like the error itself, so the message shown is unchanged; take it out with
+/// `error.downcast_ref::<DocumentSaveFailed>()`.
+#[derive(Debug, Clone)]
+pub struct DocumentSaveFailed {
+    pub doc_id: DocumentId,
+    pub path: PathBuf,
+    message: String,
+}
+
+impl std::fmt::Display for DocumentSaveFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 pub type DocumentSavedEventFuture = BoxFuture<'static, DocumentSavedEventResult>;
 
 #[derive(Debug)]
@@ -142,6 +280,8 @@ pub enum DocumentOpenError {
 
 #[derive(Debug, Clone)]
 pub struct PluginAnnotation {
+    /// The plugin that drew it: `set_annotations` replaces only the caller's.
+    pub plugin: String,
     pub char_idx: usize,
     pub text: String,
     pub style: Option<String>,
@@ -155,6 +295,68 @@ pub struct PluginAnnotation {
     /// Alternate text to use when this annotation is "dropped" to a virtual line
     /// (e.g., elbow symbol instead of arrow for diagnostics on narrow terminals)
     pub dropped_text: Option<String>,
+    /// Where an inline (not `is_line`) annotation goes on its line.
+    pub align: AnnotationAlign,
+}
+
+/// Where an inline plugin annotation goes on its line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnnotationAlign {
+    /// After the end of the line (on a virtual line below when the line leaves too little
+    /// room: it is "dropped").
+    #[default]
+    Eol,
+    /// At the right edge of the window, over the text if the line reaches it.
+    Right,
+    /// After the end of the line while it fits in the window there, else at its right edge
+    /// (a long line, or one scrolled sideways): never dropped, never out of view.
+    EolOrRight,
+}
+
+/// How many places the changelist of a buffer keeps.
+const CHANGELIST_LEN: usize = 100;
+
+/// The places of the last changes of a buffer, oldest first, kept in step with the text
+/// (`g;` / `g,`, Vim's changelist). A change on the line of the last one replaces it: typing
+/// a line is one place.
+#[derive(Debug, Default, Clone)]
+pub struct Changelist {
+    positions: Vec<usize>,
+    /// Counts the changes: a window walking the list starts again from the newest after one.
+    generation: u64,
+}
+
+impl Changelist {
+    fn record(&mut self, changes: &helix_core::ChangeSet, text: RopeSlice) {
+        let Some((from, _, _)) = changes.changes_iter().next() else {
+            return;
+        };
+        let at = changes
+            .map_pos(from, helix_core::Assoc::Before)
+            .min(text.len_chars());
+        // (a place where text is inserted moves with its text: a line added above it)
+        for position in &mut self.positions {
+            *position = changes.map_pos(*position, helix_core::Assoc::After);
+        }
+        let line = text.char_to_line(at);
+        match self.positions.last_mut() {
+            Some(last) if text.char_to_line((*last).min(text.len_chars())) == line => *last = at,
+            _ => self.positions.push(at),
+        }
+        if self.positions.len() > CHANGELIST_LEN {
+            self.positions.remove(0);
+        }
+        self.generation += 1;
+    }
+
+    /// The places, oldest first.
+    pub fn positions(&self) -> &[usize] {
+        &self.positions
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 pub struct Document {
@@ -171,6 +373,20 @@ pub struct Document {
     /// Jump label overlays for each view.
     pub(crate) jump_labels: HashMap<ViewId, Vec<Overlay>>,
     pub plugin_annotations: HashMap<ViewId, Vec<PluginAnnotation>>,
+    /// The panel a plugin shows next to a line, by view (`buffer:set_panel`).
+    pub plugin_panels: HashMap<ViewId, crate::annotations::panel::PluginPanel>,
+    /// Text plugins draw over blank cells, by view, sorted by line (`buffer:set_overlays`).
+    pub plugin_overlays: HashMap<ViewId, Vec<PluginOverlay>>,
+    /// Styles plugins give line numbers, by view (`buffer:set_line_number_styles`).
+    pub plugin_line_numbers: HashMap<ViewId, Vec<PluginLineNumberStyle>>,
+    /// Marks plugins put on the scrollbar (`buffer:set_scrollbar_marks`).
+    pub plugin_scrollbar_marks: Vec<PluginScrollbarMark>,
+    /// The window the cursor last moved in: the cursor was last where it is there.
+    last_view: Option<ViewId>,
+    /// Where the cursor was last, with the window's scroll, when that is not in a window
+    /// any more (the window closed, or the file was opened again): a window showing the
+    /// document for the first time starts there. Moved along by the edits since.
+    last_position: Option<(Selection, ViewPosition)>,
     fold_container: HashMap<ViewId, FoldContainer>,
     /// LSP document highlights for each view, stored as char ranges.
     pub(crate) document_highlights: HashMap<ViewId, DocumentHighlights>,
@@ -194,10 +410,19 @@ pub struct Document {
     workspace_root: OnceLock<PathBuf>,
     encoding: &'static encoding::Encoding,
     has_bom: bool,
+    lossy_decode: bool,
 
     pub restore_cursor: bool,
 
     /// Current indent style.
+    /// Gutter signs of plugins, by line.
+    pub plugin_signs: Vec<PluginSign>,
+    /// Gutter columns of plugins, in the order they are drawn on each side.
+    pub plugin_gutters: Vec<PluginGutter>,
+    /// Highlights of plugins.
+    pub plugin_highlights: Vec<PluginHighlight>,
+    /// Where the last changes were (`g;` / `g,`).
+    pub changelist: Changelist,
     pub indent_style: IndentStyle,
     editor_config: EditorConfig,
 
@@ -205,6 +430,9 @@ pub struct Document {
     pub line_ending: LineEnding,
 
     pub syntax: Option<Syntax>,
+    /// Changes whenever the syntax tree does (an edit reparsed, the language set): what is
+    /// worked out from the tree can be kept until it changes (see [`Self::syntax_generation`]).
+    syntax_generation: u64,
     /// Corresponding language scope name. Usually `source.<lang>`.
     pub language: Option<Arc<LanguageConfiguration>>,
 
@@ -243,16 +471,48 @@ pub struct Document {
     pub focused_at: std::time::Instant,
 
     pub readonly: bool,
+    /// A document that can't be changed at all (unlike `readonly`, which is about writing the
+    /// file): every edit is refused, by any command, undo or plugin. The message says why
+    /// (`The old version is read-only`).
+    pub locked: Option<String>,
+    /// An edit was refused since this was last taken (see `locked`): for the editor to say why.
+    pub edit_refused: bool,
+    /// The changes made since the side-by-side diff of this document was last worked out, all
+    /// in one (see [`Document::track_diff_changes`]), for the diff to follow them until it is
+    /// worked out again. `None` when not tracked, or when the changes could not be followed.
+    diff_changes: Option<helix_core::ChangeSet>,
+    /// The text the language servers have, while the document differs from it: changes were
+    /// applied without telling them (the preview of a completion, see
+    /// [`Document::apply_temporary`]). `None` when they are in step.
+    unsent_base: Option<Rope>,
+    /// The name shown for a document without a path (e.g. a historical version).
+    pub title: Option<String>,
 
     pub previous_diagnostic_ids: HashMap<LanguageServerId, String>,
 
     /// Annotations for LSP document color swatches
     pub color_swatches: Option<DocumentColorSwatches>,
+    /// Variable values of the stopped debuggee shown at the end of lines, in char order.
+    pub dap_inline_values: Vec<InlineAnnotation>,
     /// Cached LSP document links for navigation (e.g. goto_file).
     pub document_links: Vec<DocumentLink>,
+    /// LSP code lenses, ordered by position. Only filled when `editor.lsp.display-code-lenses`
+    /// is enabled.
+    pub code_lenses: Vec<CodeLens>,
+    /// The document version `code_lenses` was requested for. Lens ranges, commands and resolve
+    /// data are only valid for that version, even though `char_idx` follows edits.
+    pub code_lenses_version: Option<i32>,
+    /// Cancels the in-flight `textDocument/codeLens` request.
+    pub code_lens_controller: TaskController,
+    /// Cancels in-flight `codeLens/resolve` requests (they refer to indices in `code_lenses`).
+    pub code_lens_resolve_controller: TaskController,
+    /// The handle of the current batch of resolves; canceled with the controller.
+    pub code_lens_resolve_handle: Option<helix_event::TaskHandle>,
     // NOTE: ideally this would live on the handler for color swatches. This is blocked on a
     // large refactor that would make `&mut Editor` available on the `DocumentDidChange` event.
     pub color_swatch_controller: TaskController,
+    /// Ghost-text suggestions from the language server.
+    pub inline_completions: crate::inline_completion::InlineCompletions,
     /// Per-view task controllers for canceling in-flight document highlight requests.
     pub document_highlight_controllers: HashMap<ViewId, TaskController>,
     /// Per-view task controllers for canceling in-flight code action requests.
@@ -455,6 +715,64 @@ pub struct DocumentLink {
     pub end: usize,
     pub link: lsp::DocumentLink,
     pub language_server_id: LanguageServerId,
+}
+
+/// A code lens: a command shown along with the source text, such as "Run" or "3 references".
+#[derive(Debug, Clone)]
+pub struct CodeLens {
+    /// Character offset of the start of the lens range, mapped through edits.
+    pub char_idx: usize,
+    /// The lens as sent by the server. Kept as is for `codeLens/resolve`, which needs its
+    /// opaque `data`.
+    pub lens: lsp::CodeLens,
+    pub language_server_id: LanguageServerId,
+    /// A resolve was already attempted (or is running): don't ask again for the same lens.
+    pub resolve_attempted: bool,
+}
+
+impl Document {
+    /// The code lenses that start on `line`.
+    pub fn code_lenses_on_line(&self, line: usize) -> impl Iterator<Item = (usize, &CodeLens)> {
+        let text = self.text();
+        self.code_lenses
+            .iter()
+            .enumerate()
+            .filter(move |(_, lens)| text.char_to_line(lens.char_idx.min(text.len_chars())) == line)
+    }
+
+    /// Whether the cached code lenses belong to the current text of the document.
+    pub fn code_lenses_are_current(&self) -> bool {
+        self.code_lenses_version == Some(self.version())
+    }
+
+    pub fn clear_code_lenses(&mut self) {
+        self.code_lens_controller.cancel();
+        self.code_lens_resolve_controller.cancel();
+        self.code_lens_resolve_handle = None;
+        self.code_lenses.clear();
+        self.code_lenses_version = None;
+    }
+
+    /// Drops what the language servers computed for this document and cancels the requests for
+    /// it still in flight: document links, color swatches, document highlights, code lenses, code
+    /// action hints, symbols (and breadcrumbs), inline completions and inlay hints. For when the
+    /// document's language servers change, so none of it stays on screen from a server that no
+    /// longer serves the document (helix-editor/helix#15777). Diagnostics are kept: they are
+    /// tracked per language server and cleared as such.
+    pub fn clear_language_server_data(&mut self) {
+        self.document_link_controller.cancel();
+        self.document_links.clear();
+        self.color_swatch_controller.cancel();
+        self.color_swatches = None;
+        self.clear_all_document_highlights();
+        self.clear_code_lenses();
+        self.clear_all_code_action_hints();
+        self.document_symbols_controller.cancel();
+        self.clear_document_symbols();
+        self.inline_completions.clear();
+        self.reset_all_inlay_hints();
+        self.inlay_hints_oudated = true;
+    }
 }
 
 /// Inlay hints for a single `(Document, View)` combo.
@@ -672,12 +990,21 @@ fn apply_bom(encoding: &'static encoding::Encoding, buf: &mut [u8; BUF_SIZE]) ->
 // its sibling function, `to_writer()`.
 //
 /// Decodes a stream of bytes into UTF-8, returning a `Rope` and the
-/// encoding it was decoded as with BOM information. The optional `encoding`
-/// parameter can be used to override encoding auto-detection.
+/// encoding it was decoded as with BOM information, and whether any bytes were invalid (and
+/// replaced with U+FFFD). The optional `encoding` parameter can be used to override encoding
+/// auto-detection.
 pub fn from_reader<R: std::io::Read + ?Sized>(
     reader: &mut R,
     encoding: Option<&'static Encoding>,
-) -> Result<(Rope, &'static Encoding, bool), io::Error> {
+) -> Result<(Rope, &'static Encoding, bool, bool), io::Error> {
+    if encoding.is_none() {
+        // Detect from the whole file, not just the first chunk.
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let encoding = detect_encoding(&bytes, true);
+        return from_reader(&mut bytes.as_slice(), Some(encoding));
+    }
+
     // These two buffers are 8192 bytes in size each and are used as
     // intermediaries during the decoding process. Text read into `buf`
     // from `reader` is decoded into `buf_out` as UTF-8. Once either
@@ -709,6 +1036,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
     // contain valid UTF-8.
     let buf_str = unsafe { std::str::from_utf8_unchecked_mut(&mut buf_out[..]) };
     let mut total_written = 0usize;
+    let mut lossy = false;
     loop {
         let mut total_read = 0usize;
 
@@ -717,7 +1045,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
         // which would happen in cases where the output buffer is filled to
         // capacity.
         loop {
-            let (result, read, written, ..) = decoder.decode_to_str(
+            let (result, read, written, replaced) = decoder.decode_to_str(
                 &slice[total_read..],
                 &mut buf_str[total_written..],
                 is_empty,
@@ -729,6 +1057,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
             // the data inside the output buffer would be overwritten.
             total_read += read;
             total_written += written;
+            lossy |= replaced;
             match result {
                 encoding::CoderResult::InputEmpty => {
                     debug_assert_eq!(slice.len(), total_read);
@@ -758,7 +1087,7 @@ pub fn from_reader<R: std::io::Read + ?Sized>(
         is_empty = read == 0;
     }
     let rope = builder.finish();
-    Ok((rope, encoding, has_bom))
+    Ok((rope, encoding, has_bom, lossy))
 }
 
 pub fn read_to_string<R: std::io::Read + ?Sized>(
@@ -822,22 +1151,29 @@ fn read_and_detect_encoding<R: std::io::Read + ?Sized>(
     buf: &mut [u8],
 ) -> Result<(&'static Encoding, bool, encoding::Decoder, usize), io::Error> {
     let read = reader.read(buf)?;
-    let is_empty = read == 0;
-    let (encoding, has_bom) = encoding
-        .map(|encoding| (encoding, false))
-        .or_else(|| encoding::Encoding::for_bom(buf).map(|(encoding, _bom_size)| (encoding, true)))
-        .unwrap_or_else(|| {
-            let mut encoding_detector =
-                chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-            encoding_detector.feed(buf, is_empty);
-            (
-                encoding_detector.guess(None, chardetng::Utf8Detection::Allow),
-                false,
-            )
-        });
-    let decoder = encoding.new_decoder();
+    let buf = &buf[..read];
+    let encoding = encoding.unwrap_or_else(|| detect_encoding(buf, read == 0));
+    // Only strip a BOM that matches the encoding.
+    let has_bom = Encoding::for_bom(buf).is_some_and(|(bom, _)| bom == encoding);
+    let decoder = if has_bom {
+        encoding.new_decoder_with_bom_removal()
+    } else {
+        encoding.new_decoder_without_bom_handling()
+    };
 
     Ok((encoding, has_bom, decoder, read))
+}
+
+fn detect_encoding(buf: &[u8], last: bool) -> &'static Encoding {
+    Encoding::for_bom(buf).map_or_else(
+        || {
+            let mut encoding_detector =
+                chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+            encoding_detector.feed(buf, last);
+            encoding_detector.guess(None, chardetng::Utf8Detection::Allow)
+        },
+        |(encoding, _bom_size)| encoding,
+    )
 }
 
 // The documentation and implementation of this function should be up-to-date with
@@ -917,6 +1253,25 @@ pub async fn to_writer<'a, W: tokio::io::AsyncWriteExt + Unpin + ?Sized>(
     Ok(())
 }
 
+/// Unfolds the folds a range of `selection` starts or ends in.
+///
+/// This runs on every selection change (every cursor motion), and unfolding re-normalizes all of
+/// the view's folds: only do it when a range really is in a fold, which a lookup tells cheaply.
+fn unfold_selection(container: &mut FoldContainer, text: RopeSlice, selection: &Selection) {
+    let in_fold = |line: usize| {
+        container
+            .superest_fold_containing(line, |fold| fold.start.line..=fold.end.line)
+            .is_some()
+    };
+    let unfold = selection.iter().any(|range| {
+        let (start, end) = range.line_range(text);
+        in_fold(start) || in_fold(end)
+    });
+    if unfold {
+        container.remove_by_selection(text, selection);
+    }
+}
+
 fn take_with<T, F>(mut_ref: &mut T, f: F)
 where
     T: Default,
@@ -948,17 +1303,23 @@ impl Document {
             workspace_root: OnceLock::new(),
             encoding,
             has_bom,
+            lossy_decode: false,
             text,
             selections: HashMap::default(),
             inlay_hints: HashMap::default(),
             fold_container: HashMap::default(),
             inlay_hints_oudated: false,
             view_data: Default::default(),
+            plugin_signs: Vec::new(),
+            plugin_gutters: Vec::new(),
+            plugin_highlights: Vec::new(),
+            changelist: Changelist::default(),
             indent_style: DEFAULT_INDENT,
             editor_config: EditorConfig::default(),
             line_ending,
             restore_cursor: false,
             syntax: None,
+            syntax_generation: 0,
             language: None,
             changes,
             old_state,
@@ -975,13 +1336,31 @@ impl Document {
             version_control_head: None,
             focused_at: std::time::Instant::now(),
             readonly: false,
+            locked: None,
+            edit_refused: false,
+            diff_changes: None,
+            unsent_base: None,
+            title: None,
             jump_labels: HashMap::new(),
             plugin_annotations: HashMap::new(),
+            plugin_panels: HashMap::new(),
+            plugin_overlays: HashMap::new(),
+            plugin_line_numbers: HashMap::new(),
+            plugin_scrollbar_marks: Vec::new(),
+            last_view: None,
+            last_position: None,
             document_highlights: HashMap::new(),
             code_action_hints: HashSet::new(),
             color_swatches: None,
+            dap_inline_values: Vec::new(),
             document_links: Vec::new(),
+            code_lenses: Vec::new(),
+            code_lenses_version: None,
+            code_lens_controller: TaskController::new(),
+            code_lens_resolve_controller: TaskController::new(),
+            code_lens_resolve_handle: None,
             color_swatch_controller: TaskController::new(),
+            inline_completions: Default::default(),
             is_welcome: false,
             file_blame: None,
             is_blame_potentially_out_of_date: false,
@@ -1042,7 +1421,7 @@ impl Document {
         encoding = encoding.or(editor_config.encoding);
 
         // Open the file if it exists, otherwise assume it is a new file (and thus empty).
-        let (rope, encoding, has_bom) = if path.exists() {
+        let (rope, encoding, has_bom, lossy_decode) = if path.exists() {
             let mut file = std::fs::File::open(path)?;
             from_reader(&mut file, encoding)?
         } else {
@@ -1050,11 +1429,15 @@ impl Document {
                 .line_ending
                 .unwrap_or_else(|| config.load().default_line_ending.into());
             let encoding = encoding.unwrap_or(encoding::UTF_8);
-            (Rope::from(line_ending.as_str()), encoding, false)
+            // `charset = utf-8-bom`: a new file starts with the mark.
+            let has_bom =
+                encoding == encoding::UTF_8 && editor_config.byte_order_mark.unwrap_or(false);
+            (Rope::from(line_ending.as_str()), encoding, has_bom, false)
         };
 
         let loader = syn_loader.load();
         let mut doc = Self::from(rope, Some((encoding, has_bom)), config, syn_loader);
+        doc.lossy_decode = lossy_decode;
 
         // set the path and try detecting the language
         doc.set_path(Some(path));
@@ -1064,8 +1447,36 @@ impl Document {
 
         doc.editor_config = editor_config;
         doc.detect_indent_and_line_ending();
+        doc.restore_undo_history();
 
         Ok(doc)
+    }
+
+    /// With persistent undo on, brings back the undo history kept when the file was last
+    /// saved, if it still holds the text it was saved with.
+    fn restore_undo_history(&mut self) {
+        let config = self.config.load();
+        if !config.persistence.undo {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let dir = crate::persistence::undo_dir(config.persistence.undo_dir.as_deref());
+        let Some(saved) = crate::persistence::read_undo(&dir, &path, &self.text) else {
+            return;
+        };
+        match History::from_saved(&saved, self.text.len_chars()) {
+            Some(history) => {
+                let revision = history.current_revision();
+                self.history.set(history);
+                self.last_saved_revision = revision;
+            }
+            None => log::warn!(
+                "ignoring the undo history of {}: it does not fit the file",
+                path.display()
+            ),
+        }
     }
 
     /// The same as [`format`], but only returns formatting changes if auto-formatting
@@ -1075,7 +1486,7 @@ impl Document {
         editor: &Editor,
     ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
         if self.language_config()?.auto_format {
-            self.format(editor)
+            self.format_with(editor, false)
         } else {
             None
         }
@@ -1089,13 +1500,24 @@ impl Document {
         &self,
         editor: &Editor,
     ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
-        if let Some((fmt_cmd, fmt_args)) = self
+        self.format_with(editor, true)
+    }
+
+    /// Like [`Document::format`], but without a formatter the document is only re-indented if
+    /// `reindent` is set. Formatting on save doesn't re-indent.
+    fn format_with(
+        &self,
+        editor: &Editor,
+        reindent: bool,
+    ) -> Option<BoxFuture<'static, Result<Transaction, FormatterError>>> {
+        if let Some((fmt_cmd, fmt_args, timeout_secs)) = self
             .language_config()
             .and_then(|c| c.formatter.as_ref())
             .and_then(|formatter| {
                 Some((
                     helix_stdx::env::which(&formatter.command).ok()?,
                     &formatter.args,
+                    formatter.timeout_secs(),
                 ))
             })
         {
@@ -1129,9 +1551,11 @@ impl Document {
                 .args(args.iter().map(AsRef::as_ref))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                // A formatter that is abandoned (timeout, closed document) must not linger.
+                .kill_on_drop(true);
 
-            let formatting_future = async move {
+            let run_formatter = async move {
                 let mut process = process
                     .spawn()
                     .map_err(|e| FormatterError::SpawningFailed {
@@ -1174,40 +1598,64 @@ impl Document {
 
                 Ok(helix_core::diff::compare_ropes(&text, &Rope::from(str)))
             };
+            let formatting_future = async move {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_formatter)
+                    .await
+                    .map_err(|_| FormatterError::Timeout(timeout_secs))?
+            };
             return Some(formatting_future.boxed());
         };
 
         let text = self.text.clone();
-        // finds first language server that supports formatting and then formats
-        let language_server = self
+        if let Some(language_server) = self
             .language_servers_with_feature(LanguageServerFeature::Format)
-            .next()?;
-        let offset_encoding = language_server.offset_encoding();
-        let request = language_server.text_document_formatting(
-            self.identifier(),
-            lsp::FormattingOptions {
-                tab_size: self.tab_width() as u32,
-                insert_spaces: matches!(self.indent_style, IndentStyle::Spaces(_)),
-                ..Default::default()
-            },
-            None,
-        )?;
+            .next()
+        {
+            let offset_encoding = language_server.offset_encoding();
+            if let Some(request) = language_server.text_document_formatting(
+                self.identifier(),
+                lsp::FormattingOptions {
+                    tab_size: self.tab_width() as u32,
+                    insert_spaces: matches!(self.indent_style, IndentStyle::Spaces(_)),
+                    ..Default::default()
+                },
+                None,
+            ) {
+                let fut = async move {
+                    let edits = request
+                        .await
+                        .unwrap_or_else(|e| {
+                            log::warn!("LSP formatting failed: {}", e);
+                            Default::default()
+                        })
+                        .unwrap_or_default();
+                    Ok(helix_lsp::util::generate_transaction_from_edits(
+                        &text,
+                        edits,
+                        offset_encoding,
+                    ))
+                };
+                return Some(fut.boxed());
+            }
+        }
 
-        let fut = async move {
-            let edits = request
-                .await
-                .unwrap_or_else(|e| {
-                    log::warn!("LSP formatting failed: {}", e);
-                    Default::default()
-                })
-                .unwrap_or_default();
-            Ok(helix_lsp::util::generate_transaction_from_edits(
-                &text,
-                edits,
-                offset_encoding,
-            ))
-        };
-        Some(fut.boxed())
+        if !reindent {
+            return None;
+        }
+        // Without a formatter, fix the indentation using the indent query.
+        let syntax = self.syntax.as_ref()?;
+        let loader = self.syn_loader.load_full();
+        let query = loader.indent_query(syntax.root_language())?;
+        let changes = helix_core::indent::treesitter_format_changes(
+            query,
+            syntax,
+            &loader,
+            &self.indent_style,
+            self.tab_width(),
+            text.slice(..),
+        );
+        let transaction = helix_core::Transaction::change(&text, changes.into_iter());
+        Some(async move { Ok(transaction) }.boxed())
     }
 
     pub fn save<P: Into<PathBuf>>(
@@ -1243,6 +1691,13 @@ impl Document {
         // state without blocking any further edits.
         let text = self.text().clone();
 
+        if self.lossy_decode && !force {
+            bail!(
+                "invalid {} bytes were replaced with U+FFFD; use :w! to save anyway",
+                self.encoding.name()
+            );
+        }
+
         let path = match path {
             Some(path) => helix_stdx::path::canonicalize(path),
             None => {
@@ -1263,6 +1718,22 @@ impl Document {
 
         let encoding_with_bom_info = (self.encoding, self.has_bom);
         let last_saved_time = self.last_saved_time;
+        let failed_path = path.clone();
+        // Persistent undo: the history as it is now, written once the text is. Not with
+        // uncommitted changes (a save in insert mode): the saved text would not be the
+        // history's current state.
+        let undo = {
+            let config = self.config.load();
+            (config.persistence.undo && self.changes.is_empty()).then(|| {
+                let history = self.history.take();
+                let saved = history.to_saved();
+                self.history.set(history);
+                (
+                    crate::persistence::undo_dir(config.persistence.undo_dir.as_deref()),
+                    saved,
+                )
+            })
+        };
 
         // We encode the file according to the `Document`'s encoding.
         let future = async move {
@@ -1411,6 +1882,22 @@ impl Document {
 
             write_result?;
 
+            if let Some((dir, history)) = undo {
+                let (undo_path, undo_text) = (path.clone(), text.clone());
+                // A failed undo write leaves the save as it is.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) =
+                        crate::persistence::write_undo(&dir, &undo_path, &undo_text, history)
+                    {
+                        log::warn!(
+                            "failed to write the undo history of {}: {err}",
+                            undo_path.display()
+                        );
+                    }
+                })
+                .await;
+            }
+
             let event = DocumentSavedEvent {
                 revision: current_rev,
                 save_time,
@@ -1431,7 +1918,17 @@ impl Document {
             Ok(event)
         };
 
-        Ok(future)
+        // A failure says which document and path it is about (`DocumentSaveFailed`).
+        Ok(async move {
+            future.await.map_err(|error| {
+                let failure = DocumentSaveFailed {
+                    doc_id,
+                    path: failed_path,
+                    message: error.to_string(),
+                };
+                error.context(failure)
+            })
+        })
     }
 
     /// Detect the programming language based on the file type.
@@ -1458,11 +1955,17 @@ impl Document {
         self.indent_style = if let Some(indent_style) = self.editor_config.indent_style {
             indent_style
         } else {
-            auto_detect_indent_style(&self.text).unwrap_or_else(|| {
+            let detected = auto_detect_indent_style(&self.text).unwrap_or_else(|| {
                 self.language_config()
                     .and_then(|config| config.indent.as_ref())
                     .map_or(DEFAULT_INDENT, |config| IndentStyle::from_str(&config.unit))
-            })
+            });
+            // `indent_size` without `indent_style`: the width of the spaces, whichever the
+            // file (or its language) indents with.
+            match (detected, self.editor_config.indent_width) {
+                (IndentStyle::Spaces(_), Some(width)) => IndentStyle::Spaces(width.get()),
+                (detected, _) => detected,
+            }
         };
         if let Some(line_ending) = self
             .editor_config
@@ -1479,6 +1982,23 @@ impl Document {
                 self.editor_config = EditorConfig::find(path);
             }
         }
+    }
+
+    /// Reads the `.editorconfig` files again (one changed, or the `editor-config` option) and,
+    /// when what applies to the document changed, applies it: the indentation and the line
+    /// ending are detected again (a style set with `:indent-style` then gives way). Whether
+    /// it changed.
+    pub fn refresh_editor_config(&mut self) -> bool {
+        let editor_config = match self.path.as_ref() {
+            Some(path) if self.config.load().editor_config => EditorConfig::find(path),
+            _ => EditorConfig::default(),
+        };
+        if editor_config == self.editor_config {
+            return false;
+        }
+        self.editor_config = editor_config;
+        self.detect_indent_and_line_ending();
+        true
     }
 
     pub fn pickup_last_saved_time(&mut self) {
@@ -1534,7 +2054,9 @@ impl Document {
         self.detect_readonly();
 
         let mut file = std::fs::File::open(&path)?;
-        let (rope, ..) = from_reader(&mut file, Some(encoding))?;
+        let (rope, _, has_bom, lossy_decode) = from_reader(&mut file, Some(encoding))?;
+        self.has_bom = has_bom;
+        self.lossy_decode = lossy_decode;
 
         // Calculate the difference between the buffer and source text, and apply it.
         // This is not considered a modification of the contents of the file regardless
@@ -1599,6 +2121,7 @@ impl Document {
         loader: &syntax::Loader,
     ) {
         self.language = language_config;
+        self.syntax_generation += 1;
         self.syntax = self.language.as_ref().and_then(|config| {
             Syntax::new(self.text.slice(..), config.language(), loader)
                 .map_err(|err| {
@@ -1633,13 +2156,14 @@ impl Document {
         // TODO: use a transaction?
         self.selections
             .insert(view_id, selection.ensure_invariants(self.text().slice(..)));
+        self.last_view = Some(view_id);
 
         if let Some((container, selection)) = self
             .fold_container
             .get_mut(&view_id)
             .zip(self.selections.get(&view_id))
         {
-            container.remove_by_selection(self.text.slice(..), selection)
+            unfold_selection(container, self.text.slice(..), selection)
         }
 
         helix_event::dispatch(SelectionDidChange {
@@ -1675,9 +2199,24 @@ impl Document {
 
     /// Initializes a new selection and view_data for the given view
     /// if it does not already have them.
+    /// A window new to the document starts where the cursor was last
+    /// ([`Document::last_position`]), at the start of the document when it never was anywhere
+    /// (or without `remember-cursor-position`).
     pub fn ensure_view_init(&mut self, view_id: ViewId) {
         if !self.selections.contains_key(&view_id) {
-            self.reset_selection(view_id);
+            let last = self
+                .config
+                .load()
+                .remember_cursor_position
+                .then(|| self.last_position())
+                .flatten();
+            match last {
+                Some((selection, view_position)) => {
+                    self.set_selection(view_id, selection);
+                    self.view_data_mut(view_id).view_position = view_position;
+                }
+                None => self.reset_selection(view_id),
+            }
         }
 
         self.view_data_mut(view_id);
@@ -1694,6 +2233,14 @@ impl Document {
 
     /// Remove a view's selection and inlay hints from this document.
     pub fn remove_view(&mut self, view_id: ViewId) {
+        // the cursor was last in this window: where it is goes on being where it was last
+        if self.last_view == Some(view_id) {
+            self.last_view = None;
+            if let Some(selection) = self.selections.get(&view_id) {
+                let view_position = self.get_view_offset(view_id).unwrap_or_default();
+                self.last_position = Some((selection.clone(), view_position));
+            }
+        }
         self.selections.remove(&view_id);
         self.view_data.remove(&view_id);
         self.inlay_hints.remove(&view_id);
@@ -1703,9 +2250,101 @@ impl Document {
         self.document_highlight_controllers.remove(&view_id);
         self.code_action_hints.remove(&view_id);
         self.code_action_controllers.remove(&view_id);
+        // Folds and plugin annotations are per view too; left behind, every later
+        // edit keeps updating the folds of windows that no longer exist.
+        self.fold_container.remove(&view_id);
+        self.plugin_annotations.remove(&view_id);
+        self.plugin_panels.remove(&view_id);
+        self.plugin_overlays.remove(&view_id);
+        self.plugin_line_numbers.remove(&view_id);
     }
 
     /// Apply a [`Transaction`] to the [`Document`] to change its text.
+    /// Moves plugins' annotations, panels, highlights, signs, overlays and line number styles
+    /// with the text through `changes` (of `old_text`): an anchor stays with the text after
+    /// it, a highlight shrinks to what remains of its text (and goes when nothing does), a
+    /// sign or an overlay stays on its line (the line of the start of a deletion when its line
+    /// was deleted).
+    fn map_plugin_decorations(&mut self, changes: &helix_core::ChangeSet, old_text: &Rope) {
+        use helix_core::Assoc;
+        for annotations in self.plugin_annotations.values_mut() {
+            for annotation in annotations {
+                annotation.char_idx = changes.map_pos(annotation.char_idx, Assoc::After);
+            }
+        }
+        for panel in self.plugin_panels.values_mut() {
+            panel.char_idx = changes.map_pos(panel.char_idx, Assoc::After);
+        }
+        if !self.plugin_highlights.is_empty() {
+            for highlight in &mut self.plugin_highlights {
+                let from = changes.map_pos(highlight.from, Assoc::After);
+                let to = changes.map_pos(highlight.to, Assoc::Before);
+                highlight.from = from;
+                highlight.to = to.max(from);
+            }
+            self.plugin_highlights.retain(|h| h.from < h.to);
+        }
+        if !self.plugin_signs.is_empty() {
+            let old_lines = old_text.len_lines();
+            let new_text = self.text.slice(..);
+            for sign in &mut self.plugin_signs {
+                let start = old_text.line_to_char(sign.line.min(old_lines.saturating_sub(1)));
+                let mapped = changes
+                    .map_pos(start, Assoc::After)
+                    .min(new_text.len_chars());
+                sign.line = new_text.char_to_line(mapped);
+            }
+            self.plugin_signs.sort_by_key(|sign| sign.line);
+        }
+        if self
+            .plugin_gutters
+            .iter()
+            .any(|gutter| !gutter.cells.is_empty())
+        {
+            let old_lines = old_text.len_lines();
+            let new_text = self.text.slice(..);
+            for gutter in &mut self.plugin_gutters {
+                for cell in &mut gutter.cells {
+                    let start = old_text.line_to_char(cell.line.min(old_lines.saturating_sub(1)));
+                    let mapped = changes
+                        .map_pos(start, Assoc::After)
+                        .min(new_text.len_chars());
+                    cell.line = new_text.char_to_line(mapped);
+                }
+                gutter.cells.sort_by_key(|cell| cell.line);
+            }
+        }
+        if !self.plugin_overlays.is_empty()
+            || !self.plugin_line_numbers.is_empty()
+            || !self.plugin_scrollbar_marks.is_empty()
+        {
+            let old_lines = old_text.len_lines();
+            let new_text = self.text.slice(..);
+            let map_line = |line: usize| {
+                let start = old_text.line_to_char(line.min(old_lines.saturating_sub(1)));
+                let mapped = changes
+                    .map_pos(start, Assoc::After)
+                    .min(new_text.len_chars());
+                new_text.char_to_line(mapped)
+            };
+            for overlays in self.plugin_overlays.values_mut() {
+                for overlay in overlays.iter_mut() {
+                    overlay.line = map_line(overlay.line);
+                }
+                overlays.sort_by_key(|overlay| overlay.line);
+            }
+            for styles in self.plugin_line_numbers.values_mut() {
+                for style in styles {
+                    style.first = map_line(style.first);
+                    style.last = map_line(style.last).max(style.first);
+                }
+            }
+            for mark in &mut self.plugin_scrollbar_marks {
+                mark.line = map_line(mark.line);
+            }
+        }
+    }
+
     fn apply_impl(
         &mut self,
         transaction: &Transaction,
@@ -1714,10 +2353,33 @@ impl Document {
     ) -> bool {
         use helix_core::Assoc;
 
-        let old_doc = self.text().clone();
         let changes = transaction.changes();
+        if self.locked.is_some() && !changes.is_empty() {
+            self.edit_refused = true;
+            return false;
+        }
+        let old_doc = self.text().clone();
         if !changes.apply(&mut self.text) {
             return false;
+        }
+        if !changes.is_empty() {
+            if emit_lsp_notification {
+                self.unsent_base = None;
+            } else {
+                // the servers keep the text from before; back to it (the preview taken back),
+                // they are in step again
+                let base = self.unsent_base.take().unwrap_or_else(|| old_doc.clone());
+                if base.len_chars() != self.text.len_chars() || base != self.text {
+                    self.unsent_base = Some(base);
+                }
+            }
+        }
+        if let Some(tracked) = self.diff_changes.take() {
+            // changes since the diff was worked out, one after the other (lengths that don't
+            // line up can't be followed: the diff is then worked out again)
+            if tracked.len_after() == changes.len() {
+                self.diff_changes = Some(tracked.compose(changes.clone()));
+            }
         }
 
         if changes.is_empty() {
@@ -1732,6 +2394,10 @@ impl Document {
 
         self.modified_since_accessed = true;
         self.version += 1;
+        // an edit made in a window: the cursor is there
+        if self.selections.contains_key(&view_id) {
+            self.last_view = Some(view_id);
+        }
 
         for container in self.fold_container.values_mut() {
             container.update_by_transaction(self.text.slice(..), old_doc.slice(..), transaction);
@@ -1746,7 +2412,7 @@ impl Document {
                 .ensure_invariants(self.text.slice(..));
 
             if let Some(container) = self.fold_container.get_mut(id) {
-                container.remove_by_selection(self.text.slice(..), &ensured_selection);
+                unfold_selection(container, self.text.slice(..), &ensured_selection);
             }
 
             *selection = ensured_selection;
@@ -1756,6 +2422,16 @@ impl Document {
             view_data.view_position.anchor = transaction
                 .changes()
                 .map_pos(view_data.view_position.anchor, Assoc::Before);
+        }
+
+        if let Some((selection, view_position)) = &mut self.last_position {
+            *selection = selection
+                .clone()
+                .map(transaction.changes())
+                .ensure_invariants(self.text.slice(..));
+            view_position.anchor = transaction
+                .changes()
+                .map_pos(view_position.anchor, Assoc::Before);
         }
 
         // generate revert to savepoint
@@ -1778,6 +2454,7 @@ impl Document {
 
         // update tree-sitter syntax tree
         if let Some(syntax) = &mut self.syntax {
+            self.syntax_generation += 1;
             let loader = self.syn_loader.load();
             if let Err(err) = syntax.update(
                 old_doc.slice(..),
@@ -1795,6 +2472,10 @@ impl Document {
         if let Some(diff_handle) = &self.diff_handle {
             diff_handle.update_document(self.text.clone(), false);
         }
+
+        // Plugins' decorations follow the text they were put on.
+        self.map_plugin_decorations(changes, &old_doc);
+        self.changelist.record(changes, self.text.slice(..));
 
         // map diagnostics over changes too
         changes.update_positions(self.diagnostics.iter_mut().map(|diagnostic| {
@@ -1844,6 +2525,8 @@ impl Document {
                     .map(|annotation| (&mut annotation.char_idx, Assoc::After)),
             );
         };
+
+        apply_inlay_hint_changes(&mut self.dap_inline_values);
 
         self.inlay_hints_oudated = true;
         for text_annotation in self.inlay_hints.values_mut() {
@@ -1949,6 +2632,30 @@ impl Document {
         }
         success
     }
+    /// Whether the document has changes the language servers weren't told of (the preview of
+    /// a completion): positions in it may not exist in their text, so requests made with them
+    /// (highlights, signature help, inlay hints) would fail.
+    pub fn has_unsent_changes(&self) -> bool {
+        self.unsent_base.is_some()
+    }
+
+    /// Starts (again) collecting the changes made to this document, from its text now: see
+    /// [`Document::diff_changes`].
+    pub fn track_diff_changes(&mut self) {
+        self.diff_changes = Some(helix_core::ChangeSet::new(self.text.slice(..)));
+    }
+
+    /// Stops collecting changes for a diff.
+    pub fn untrack_diff_changes(&mut self) {
+        self.diff_changes = None;
+    }
+
+    /// The changes made since [`Document::track_diff_changes`], all in one; `None` when not
+    /// tracked or when they could not be followed.
+    pub fn diff_changes(&self) -> Option<&helix_core::ChangeSet> {
+        self.diff_changes.as_ref()
+    }
+
     /// Apply a [`Transaction`] to the [`Document`] to change its text.
     pub fn apply(&mut self, transaction: &Transaction, view_id: ViewId) -> bool {
         self.apply_inner(transaction, view_id, true)
@@ -1956,6 +2663,14 @@ impl Document {
 
     /// Get the line blame for this view
     pub fn line_blame(&self, cursor_line: u32, format: &str) -> Result<String, LineBlameError<'_>> {
+        Ok(self.line_blame_data(cursor_line)?.parse_format(format))
+    }
+
+    /// The commit that last changed `cursor_line`, with all its details.
+    pub fn line_blame_data(
+        &self,
+        cursor_line: u32,
+    ) -> Result<helix_vcs::LineBlame, LineBlameError<'_>> {
         // how many lines were inserted and deleted before the cursor line
         let (inserted_lines, deleted_lines) = self
             .diff_handle()
@@ -2001,11 +2716,7 @@ impl Document {
             },
         };
 
-        let line_blame = file_blame
-            .blame_for_line(cursor_line, inserted_lines, deleted_lines)
-            .parse_format(format);
-
-        Ok(line_blame)
+        Ok(file_blame.blame_for_line(cursor_line, inserted_lines, deleted_lines))
     }
 
     /// Apply a [`Transaction`] to the [`Document`] to change its text
@@ -2033,8 +2744,6 @@ impl Document {
         if success {
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
         }
         success
     }
@@ -2120,8 +2829,24 @@ impl Document {
         if success {
             // reset changeset to fix len
             self.changes = ChangeSet::new(self.text().slice(..));
-            // Sync with changes with the jumplist selections.
-            view.sync_changes(self);
+        }
+        success
+    }
+
+    /// Turns the text into that of history revision `revision` (the undo tree), committing
+    /// pending changes first. Returns whether the text changed.
+    pub fn jump_to_revision(&mut self, view: &mut View, revision: usize) -> bool {
+        self.append_changes_to_history(view);
+        let txns = self.history.get_mut().jump_to_revision(revision);
+        let mut success = false;
+        for txn in txns {
+            if self.apply_impl(&txn, view.id, true) {
+                success = true;
+            }
+        }
+        if success {
+            // reset changeset to fix len
+            self.changes = ChangeSet::new(self.text().slice(..));
         }
         success
     }
@@ -2155,9 +2880,6 @@ impl Document {
         let mut history = self.history.take();
         history.commit_revision(&transaction, &old_state);
         self.history.set(history);
-
-        // Update jumplist entries in the view.
-        view.apply(&transaction, self);
     }
 
     pub fn id(&self) -> DocumentId {
@@ -2196,6 +2918,7 @@ impl Document {
         );
         self.last_saved_revision = rev;
         self.last_saved_time = save_time;
+        self.lossy_decode = false;
     }
 
     /// Get the document's latest saved revision.
@@ -2205,10 +2928,30 @@ impl Document {
 
     /// Get the current revision number
     pub fn get_current_revision(&mut self) -> usize {
+        self.current_revision()
+    }
+
+    pub(crate) fn current_revision(&self) -> usize {
         let history = self.history.take();
         let current_revision = history.current_revision();
         self.history.set(history);
         current_revision
+    }
+
+    /// Maps a selection of the text at history revision `revision` to the current text.
+    pub fn map_selection_from_revision(&self, selection: &Selection, revision: usize) -> Selection {
+        let history = self.history.take();
+        let committed = (history.current_revision() != revision)
+            .then(|| history.changes_since(revision))
+            .flatten();
+        self.history.set(history);
+        let mut selection = selection.clone();
+        if let Some(committed) = committed {
+            selection = selection.map(committed.changes());
+        }
+        selection
+            .map(&self.changes)
+            .ensure_invariants(self.text.slice(..))
     }
 
     /// Corresponding language scope name. Usually `source.<lang>`.
@@ -2258,6 +3001,21 @@ impl Document {
     }
 
     /// Current document version, incremented at each change.
+    /// The inline completion to show for `view`, if it is still valid: the
+    /// document was not edited and the (single) cursor did not move since the
+    /// suggestion was requested.
+    pub fn inline_completion(
+        &self,
+        view: ViewId,
+    ) -> Option<&crate::inline_completion::InlineCompletion> {
+        let selection = self.selections.get(&view)?;
+        if selection.len() != 1 {
+            return None;
+        }
+        let cursor = selection.primary().cursor(self.text.slice(..));
+        self.inline_completions.current(view, self.version, cursor)
+    }
+
     pub fn version(&self) -> i32 {
         self.version
     }
@@ -2351,6 +3109,17 @@ impl Document {
 
     #[inline]
     /// Tree-sitter AST tree
+    /// Replaces the syntax tree (a picker's preview of a file parsed in the background).
+    pub fn set_syntax(&mut self, syntax: Option<Syntax>) {
+        self.syntax = syntax;
+        self.syntax_generation += 1;
+    }
+
+    /// A number that changes whenever the syntax tree does: the same number, the same tree.
+    pub fn syntax_generation(&self) -> u64 {
+        self.syntax_generation
+    }
+
     pub fn syntax(&self) -> Option<&Syntax> {
         self.syntax.as_ref()
     }
@@ -2438,6 +3207,37 @@ impl Document {
         self.view_data(view_id).view_position
     }
 
+    /// Where the cursor was last in the document, and the scroll of its window: where it is
+    /// in the window it last moved in, or, that window closed, where it was when it closed
+    /// (or where [`Document::remember_position`] says). `None` when the document was never
+    /// shown.
+    pub fn last_position(&self) -> Option<(Selection, ViewPosition)> {
+        if let Some(view_id) = self.last_view {
+            if let Some(selection) = self.selections.get(&view_id) {
+                let view_position = self.get_view_offset(view_id).unwrap_or_default();
+                return Some((selection.clone(), view_position));
+            }
+        }
+        self.last_position.clone()
+    }
+
+    /// The window the cursor last moved in, while it is open.
+    pub fn last_view(&self) -> Option<ViewId> {
+        self.last_view
+            .filter(|view_id| self.selections.contains_key(view_id))
+    }
+
+    /// Notes where the cursor was last (when the file was last closed, say): the next window
+    /// to show the document starts there. Ignored when it lies past the end of the text (the
+    /// file changed since) or when the cursor has been somewhere in the document already.
+    pub fn remember_position(&mut self, selection: Selection, view_position: ViewPosition) {
+        let len = self.text.len_chars();
+        let fits = view_position.anchor <= len && selection.ranges().iter().all(|r| r.to() <= len);
+        if fits && self.last_position().is_none() {
+            self.last_position = Some((selection, view_position));
+        }
+    }
+
     pub fn set_view_offset(&mut self, view_id: ViewId, new_offset: ViewPosition) {
         self.view_data_mut(view_id).view_position = new_offset;
     }
@@ -2468,7 +3268,9 @@ impl Document {
 
     pub fn display_name(&self) -> Cow<'_, str> {
         self.relative_path()
-            .map_or_else(|| SCRATCH_BUFFER_NAME.into(), |path| path.to_string_lossy())
+            .map(|path| path.to_string_lossy())
+            .or_else(|| self.title.as_deref().map(Cow::Borrowed))
+            .unwrap_or_else(|| SCRATCH_BUFFER_NAME.into())
     }
 
     // transact(Fn) ?
@@ -2587,6 +3389,11 @@ impl Document {
     }
 
     #[inline]
+    /// The width of the plugins' gutter columns.
+    pub fn plugin_gutters_width(&self) -> usize {
+        self.plugin_gutters.iter().map(|gutter| gutter.width).sum()
+    }
+
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
@@ -2623,6 +3430,16 @@ impl Document {
                 diagnostic.range,
                 diagnostic.severity,
                 diagnostic.provider.clone(),
+            )
+        });
+    }
+
+    /// Removes the diagnostics plugins set (`buffer:set_diagnostics`).
+    pub fn clear_plugin_diagnostics(&mut self) {
+        self.diagnostics.retain(|diagnostic| {
+            !matches!(
+                diagnostic.provider,
+                helix_core::diagnostic::DiagnosticProvider::Plugin { .. }
             )
         });
     }
@@ -2667,14 +3484,17 @@ impl Document {
             .or(global_config)
     }
 
-    pub fn snippet_ctx(&self) -> SnippetRenderCtx {
-        SnippetRenderCtx {
-            // TODO snippet variable resolution
-            resolve_var: Box::new(|_| None),
-            tab_width: self.tab_width(),
-            indent_style: self.indent_style,
-            line_ending: self.line_ending.as_str(),
-        }
+    /// The context used to render a snippet into this document, as seen from `view_id`.
+    ///
+    /// `mode` decides whether a one character range counts as a selection and `clipboard` is the
+    /// text `$CLIPBOARD` expands to.
+    pub fn snippet_ctx(
+        &self,
+        view_id: ViewId,
+        mode: Mode,
+        clipboard: Option<String>,
+    ) -> SnippetRenderCtx {
+        crate::snippets::variables::render_ctx(self, view_id, mode, clipboard)
     }
 
     pub fn text_width(&self) -> usize {
@@ -3007,6 +3827,7 @@ pub enum FormatterError {
     WaitForOutputFailed,
     InvalidUtf8Output,
     NonZeroExitStatus(Option<String>),
+    Timeout(u64),
 }
 
 impl std::error::Error for FormatterError {}
@@ -3024,6 +3845,9 @@ impl Display for FormatterError {
             Self::NonZeroExitStatus(None) => {
                 write!(f, "Formatter exited with non zero exit status")
             }
+            Self::Timeout(seconds) => {
+                write!(f, "Formatter timed out after {seconds} seconds")
+            }
         }
     }
 }
@@ -3033,6 +3857,192 @@ mod test {
     use arc_swap::ArcSwap;
 
     use super::*;
+
+    /// A completion previewed (changes not sent to the language servers) leaves the document
+    /// out of step with them until it is taken back, or a change is sent.
+    #[test]
+    fn unsent_changes_are_known() {
+        let mut doc = Document::from(
+            Rope::from("fmt.\n"),
+            None,
+            Arc::new(ArcSwap::new(Arc::new(Config::default()))),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let view = ViewId::default();
+        doc.set_selection(view, Selection::single(4, 4));
+        let unsent: bool = doc.has_unsent_changes();
+        assert!(!unsent);
+
+        // the preview of `Println`, then of `Printf` instead
+        let preview = Transaction::change(doc.text(), [(4, 4, Some("Println".into()))].into_iter());
+        doc.apply_temporary(&preview, view);
+        assert!(doc.has_unsent_changes());
+        let other = Transaction::change(doc.text(), [(4, 11, Some("Printf".into()))].into_iter());
+        doc.apply_temporary(&other, view);
+        assert!(doc.has_unsent_changes());
+        // taken back: in step again
+        let back = Transaction::change(doc.text(), [(4, 10, None)].into_iter());
+        doc.apply_temporary(&back, view);
+        assert_eq!(doc.text(), "fmt.\n");
+        assert!(!doc.has_unsent_changes());
+
+        // previewed, then a change sent (the item taken): in step
+        doc.apply_temporary(&preview, view);
+        assert!(doc.has_unsent_changes());
+        let typed = Transaction::change(doc.text(), [(0, 0, Some("x".into()))].into_iter());
+        doc.apply(&typed, view);
+        assert!(!doc.has_unsent_changes());
+    }
+
+    fn doc_with_text(text: &str) -> Document {
+        Document::from(
+            Rope::from(text),
+            None,
+            Arc::new(ArcSwap::new(Arc::new(Config::default()))),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        )
+    }
+
+    /// A cursor on the character at `at` (one character selected).
+    fn cursor(at: usize) -> Selection {
+        Selection::single(at, at + 1)
+    }
+
+    /// Four different window ids.
+    fn view_ids() -> [ViewId; 4] {
+        let mut views = slotmap::SlotMap::<ViewId, ()>::with_key();
+        [(); 4].map(|()| views.insert(()))
+    }
+
+    /// A window new to a document starts where the cursor was last: in the window it last
+    /// moved in, while that one is open, where it was when it closed after.
+    #[test]
+    fn a_new_window_starts_where_the_cursor_was_last() {
+        let mut doc = doc_with_text("one\ntwo\nthree\nfour\n");
+        let [first, second, third, _] = view_ids();
+        let none: Option<(Selection, ViewPosition)> = doc.last_position();
+        assert_eq!(none, None, "never shown");
+
+        doc.ensure_view_init(first);
+        let start: Selection = doc.selection(first).clone();
+        assert_eq!(
+            start,
+            Selection::single(0, 1),
+            "a new document starts at its start"
+        );
+
+        // the cursor moves in the first window: the second starts there
+        doc.set_selection(first, cursor(9));
+        doc.set_view_offset(
+            first,
+            ViewPosition {
+                anchor: 4,
+                ..Default::default()
+            },
+        );
+        doc.ensure_view_init(second);
+        assert_eq!(doc.selection(second), &cursor(9));
+        let offset: ViewPosition = doc.view_offset(second);
+        assert_eq!(offset.anchor, 4_usize);
+
+        // it moves in the second, which then closes: where it was there is where it was last
+        doc.set_selection(second, cursor(14));
+        let last: Option<ViewId> = doc.last_view();
+        assert_eq!(last, Some(second));
+        doc.remove_view(second);
+        assert_eq!(doc.last_view(), None);
+        doc.ensure_view_init(third);
+        assert_eq!(doc.selection(third), &cursor(14));
+        // the first window keeps its own place
+        assert_eq!(doc.selection(first), &cursor(9));
+    }
+
+    /// Where the cursor was last, its window closed, moves with the edits made after (made
+    /// with no window of the document); an edit made in a window puts the cursor's last place
+    /// there.
+    #[test]
+    fn the_last_position_moves_with_edits() {
+        let mut doc = doc_with_text("one\ntwo\nthree\n");
+        let [first, second, third, fourth] = view_ids();
+        doc.ensure_view_init(first);
+        doc.ensure_view_init(second);
+        doc.set_selection(second, cursor(8));
+        doc.remove_view(second);
+        doc.remove_view(first);
+        let shown: usize = doc.selections().len();
+        assert_eq!(shown, 0_usize, "shown nowhere");
+
+        // a line put before it
+        let edit = Transaction::change(doc.text(), [(0, 0, Some("zero\n".into()))].into_iter());
+        let applied: bool = doc.apply_impl(&edit, third, true);
+        assert!(applied);
+        let (selection, _) = doc.last_position().expect("noted when the window closed");
+        assert_eq!(selection, cursor(13));
+        doc.ensure_view_init(third);
+        assert_eq!(doc.selection(third), &cursor(13));
+
+        // an edit made in a window: the cursor was last there, even without moving it
+        doc.ensure_view_init(fourth);
+        doc.set_selection(third, cursor(0));
+        let edit = Transaction::change(doc.text(), [(19, 19, Some("!".into()))].into_iter());
+        doc.apply(&edit, fourth);
+        let last: Option<ViewId> = doc.last_view();
+        assert_eq!(last, Some(fourth));
+    }
+
+    /// Without `remember-cursor-position`, a new window starts at the start of the document,
+    /// wherever the cursor was in the others.
+    #[test]
+    fn without_the_setting_a_new_window_starts_at_the_start() {
+        let config = Config {
+            remember_cursor_position: false,
+            ..Config::default()
+        };
+        let mut doc = Document::from(
+            Rope::from("one\ntwo\nthree\n"),
+            None,
+            Arc::new(ArcSwap::new(Arc::new(config))),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let [first, second, ..] = view_ids();
+        doc.ensure_view_init(first);
+        doc.set_selection(first, cursor(8));
+        let last: Option<(Selection, ViewPosition)> = doc.last_position();
+        assert_eq!(last.map(|(selection, _)| selection), Some(cursor(8)));
+
+        doc.ensure_view_init(second);
+        assert_eq!(doc.selection(second), &Selection::single(0, 1));
+        assert_eq!(
+            doc.selection(first),
+            &cursor(8),
+            "the first keeps its place"
+        );
+    }
+
+    /// A remembered place (the file's, from when it was last closed) is where a new window
+    /// starts; one past the end of the text (the file changed since) is not used.
+    #[test]
+    fn a_remembered_position_is_used_when_it_fits() {
+        let [view, ..] = view_ids();
+        let position = ViewPosition {
+            anchor: 4,
+            horizontal_offset: 0,
+            vertical_offset: 0,
+        };
+
+        let mut doc = doc_with_text("one\ntwo\nthree\n");
+        doc.remember_position(cursor(10), position);
+        doc.ensure_view_init(view);
+        assert_eq!(doc.selection(view), &cursor(10));
+        assert_eq!(doc.view_offset(view), position);
+
+        let mut doc = doc_with_text("one\n");
+        doc.remember_position(cursor(10), position);
+        let ignored: Option<(Selection, ViewPosition)> = doc.last_position();
+        assert_eq!(ignored, None);
+        doc.ensure_view_init(view);
+        assert_eq!(doc.selection(view), &Selection::single(0, 1));
+    }
 
     #[test]
     fn changeset_to_changes_ignore_line_endings() {
@@ -3203,6 +4213,24 @@ mod test {
             .to_string(),
             helix_core::NATIVE_LINE_ENDING.as_str()
         );
+    }
+
+    #[test]
+    fn detect_encoding_past_first_read() {
+        let mut bytes = b"a\n".repeat(BUF_SIZE);
+        bytes.extend(b"caf\xe9\n");
+        let (rope, encoding, ..) = from_reader(&mut bytes.as_slice(), None).unwrap();
+        assert_eq!(encoding, encoding::WINDOWS_1252);
+        assert!(rope.to_string().ends_with("café\n"));
+    }
+
+    #[test]
+    fn forced_encoding_keeps_foreign_bom_as_text() {
+        let utf8_bom = "\u{feff}é".as_bytes();
+        let (rope, _, has_bom, _) =
+            from_reader(&mut &utf8_bom[..], Some(encoding::WINDOWS_1252)).unwrap();
+        assert_eq!(rope, "ï»¿Ã©");
+        assert!(!has_bom);
     }
 
     macro_rules! decode {
@@ -3378,5 +4406,38 @@ mod breadcrumb_tests {
 
         assert!(!crumbs.elided());
         assert!(crumbs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod changelist_tests {
+    use super::{Changelist, CHANGELIST_LEN};
+    use helix_core::{Rope, Transaction};
+
+    /// Inserts `text` at `at` in `doc`, recording the change.
+    fn insert(list: &mut Changelist, doc: &mut Rope, at: usize, text: &str) {
+        let transaction = Transaction::insert(doc, &helix_core::Selection::point(at), text.into());
+        transaction.apply(doc);
+        list.record(transaction.changes(), doc.slice(..));
+    }
+
+    #[test]
+    fn changes_on_one_line_are_one_place_and_the_list_is_capped() {
+        let mut doc = Rope::from("a\nb\n");
+        let mut list = Changelist::default();
+        insert(&mut list, &mut doc, 0, "x");
+        insert(&mut list, &mut doc, 1, "y");
+        assert_eq!(list.positions(), &[1_usize]);
+        insert(&mut list, &mut doc, 4, "z");
+        assert_eq!(list.positions(), &[1_usize, 4]);
+        // a line added above moves the places down with their text
+        insert(&mut list, &mut doc, 0, "new\n");
+        assert_eq!(list.positions(), &[5_usize, 8, 0]);
+        assert_eq!(list.generation(), 4_u64);
+        // capped: the oldest places go
+        for _ in 0..CHANGELIST_LEN + 10 {
+            insert(&mut list, &mut doc, 0, "line\n");
+        }
+        assert_eq!(list.positions().len(), CHANGELIST_LEN);
     }
 }

@@ -4,10 +4,126 @@ use super::*;
 
 mod insert;
 mod movement;
+mod picker;
 mod reverse_selection_contents;
 mod rotate_selection_contents;
 mod text_folding;
+mod workspace_edit;
 mod write;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn select_all_diagnostics_inside_selection() -> anyhow::Result<()> {
+    use helix_core::diagnostic::{
+        Diagnostic, DiagnosticProvider, DiagnosticTag, LanguageServerId, Severity,
+    };
+    use helix_stdx::range::Range as DiagnosticRange;
+
+    let mut app = AppBuilder::new()
+        .with_input_text(indoc! {"\
+            #[|]#aaa
+            bbb
+            ccc
+        "})
+        .build()?;
+
+    let provider = DiagnosticProvider::Lsp {
+        server_id: LanguageServerId::default(),
+        identifier: None,
+    };
+
+    {
+        let (_view, doc) = helix_view::current!(app.editor);
+        doc.replace_diagnostics(
+            [
+                Diagnostic {
+                    range: DiagnosticRange { start: 0, end: 3 },
+                    ends_at_word: true,
+                    starts_at_word: true,
+                    zero_width: false,
+                    line: 0,
+                    message: "first".into(),
+                    severity: Some(Severity::Error),
+                    code: None,
+                    provider: provider.clone(),
+                    tags: Vec::<DiagnosticTag>::new(),
+                    source: None,
+                    data: None,
+                },
+                Diagnostic {
+                    range: DiagnosticRange { start: 8, end: 11 },
+                    ends_at_word: true,
+                    starts_at_word: true,
+                    zero_width: false,
+                    line: 2,
+                    message: "second".into(),
+                    severity: Some(Severity::Warning),
+                    code: None,
+                    provider,
+                    tags: Vec::<DiagnosticTag>::new(),
+                    source: None,
+                    data: None,
+                },
+            ],
+            &[],
+            None,
+        );
+    }
+
+    test_key_sequence(
+        &mut app,
+        Some("%mId"),
+        Some(&|app| {
+            let (view, doc) = helix_view::current_ref!(app.editor);
+            assert_eq!(
+                indoc! {"\
+                    #[aaa|]#
+                    bbb
+                    #(ccc|)#
+                "},
+                helix_core::test::plain(doc.text().slice(..), doc.selection(view.id))
+            );
+        }),
+        false,
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn select_all_tree_sitter_textobjects_inside_selection() -> anyhow::Result<()> {
+    test_with_config(
+        AppBuilder::new().with_file("foo.rs", None),
+        (
+            indoc! {"\
+                #[|]#fn foo(first: i32, second: bool) {}
+            "},
+            "%mIa",
+            indoc! {"\
+                fn foo(#[first: i32|]#, #(second: bool|)#) {}
+            "},
+        ),
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn select_all_word_textobjects_inside_selection() -> anyhow::Result<()> {
+    test((
+        indoc! {"\
+            #[|]#one two three
+        "},
+        "%mIw",
+        indoc! {"\
+            #[one|]# #(two|)# #(three|)#
+        "},
+    ))
+    .await?;
+
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn search_selection_detect_word_boundaries_at_eof() -> anyhow::Result<()> {
@@ -222,9 +338,10 @@ async fn test_multi_selection_paste() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Shell commands run as background jobs, which are dispatched through a queue that is
+// set up once per runtime, so every case gets a test (and runtime) of its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_multi_selection_shell_commands() -> anyhow::Result<()> {
-    // pipe
+async fn test_multi_selection_shell_commands_pipe() -> anyhow::Result<()> {
     test((
         indoc! {"\
             #[|lorem]#
@@ -238,9 +355,11 @@ async fn test_multi_selection_shell_commands() -> anyhow::Result<()> {
             #(|foo)#"
         },
     ))
-    .await?;
+    .await
+}
 
-    // insert-output
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multi_selection_shell_commands_insert_output() -> anyhow::Result<()> {
     test((
         indoc! {"\
             #[|lorem]#
@@ -254,9 +373,11 @@ async fn test_multi_selection_shell_commands() -> anyhow::Result<()> {
             #(|foo)#dolor
             "},
     ))
-    .await?;
+    .await
+}
 
-    // append-output
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multi_selection_shell_commands_append_output() -> anyhow::Result<()> {
     test((
         indoc! {"\
             #[|lorem]#
@@ -270,9 +391,7 @@ async fn test_multi_selection_shell_commands() -> anyhow::Result<()> {
             dolor#(|foo)#
             "},
     ))
-    .await?;
-
-    Ok(())
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -542,6 +661,132 @@ async fn test_insert_with_indent() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_open_below_at_block_end_stays_in_block() -> anyhow::Result<()> {
+    test((
+        indoc! { "\
+            def f():
+                #[y|]# = 1
+            z = 2
+            "
+        },
+        ":lang python<ret>ox<esc>",
+        indoc! { "\
+            def f():
+                y = 1
+                x#[
+            |]#z = 2
+            "
+        },
+    ))
+    .await?;
+
+    test((
+        indoc! { "\
+            def f():
+                #[y|]# = 1"
+        },
+        ":lang python<ret>ox<esc>",
+        indoc! { "\
+            def f():
+                y = 1
+                x#[
+            |]#"
+        },
+    ))
+    .await?;
+
+    // `@extend.prevent-once` after `return` still dedents (mid-file)
+    test((
+        indoc! { "\
+            def f():
+                #[r|]#eturn 1"
+        },
+        ":lang python<ret>ox<esc>",
+        indoc! { "\
+            def f():
+                return 1
+            x#[
+            |]#"
+        },
+    ))
+    .await?;
+
+    test((
+        indoc! { "\
+            a:
+              #[b|]#: 1"
+        },
+        ":lang yaml<ret>ox<esc>",
+        indoc! { "\
+            a:
+              b: 1
+              x#[
+            |]#"
+        },
+    ))
+    .await?;
+
+    // A node that ends at the cursor
+    test((
+        indoc! { "\
+            if x
+              #[p|]#uts \"a\"
+            end"
+        },
+        ":lang crystal<ret>ox<esc>",
+        indoc! { "\
+            if x
+              puts \"a\"
+              x#[
+            |]#end"
+        },
+    ))
+    .await?;
+
+    test((
+        "def f():\n    #[y|]# = 1  ",
+        ":lang python<ret>ox<esc>",
+        "def f():\n    y = 1  \n    x#[\n|]#",
+    ))
+    .await?;
+
+    // A trailing comment is part of the block before it, but a dedented one ends the block.
+    let mut config = test_config();
+    config.editor.continue_comments = false;
+    config.editor.indent_heuristic = helix_core::syntax::config::IndentationHeuristic::TreeSitter;
+    test_with_config(
+        AppBuilder::new().with_config(config.clone()),
+        (
+            "a:\n  b: 1\n#[#|]# c\nz: 2\n",
+            ":lang yaml<ret>ox<esc>",
+            "a:\n  b: 1\n# c\nx#[\n|]#z: 2\n",
+        ),
+    )
+    .await?;
+
+    // `@extend` must not stretch a node that closes on the cursor line.
+    test((
+        "#[f|]#oo := \"bar\"\nbaz := 1\n",
+        ":lang just<ret>ox<esc>",
+        "foo := \"bar\"\nx#[\n|]#baz := 1\n",
+    ))
+    .await?;
+
+    // trailing comment
+    test_with_config(
+        AppBuilder::new().with_config(config.clone()),
+        (
+            "#[i|]#f (x) // c\n    foo();\n",
+            ":lang c<ret>ox<esc>",
+            "if (x) // c\n    x#[\n|]#    foo();\n",
+        ),
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_join_selections() -> anyhow::Result<()> {
     // normal join
     test((
@@ -707,6 +952,18 @@ async fn test_join_selections_comment() -> anyhow::Result<()> {
 \t// with indent]#",
         ":lang go<ret>J",
         "#[|\t// Join comments with indent]#",
+    ))
+    .await?;
+
+    test((
+        indoc! {"\
+            #[|// Join comments
+            // through injected comment syntax]#
+        "},
+        ":lang go<ret>J",
+        indoc! {"\
+            #[|// Join comments through injected comment syntax]#
+        "},
     ))
     .await?;
 
@@ -979,19 +1236,18 @@ async fn test_move_selection_single_selection_top_up() -> anyhow::Result<()> {
     .await?;
     Ok(())
 }
-// #[tokio::test(flavor = "multi_thread")]
-// async fn test_move_selection_single_selection_bottom_down() -> anyhow::Result<()> {
-//     // If going down on the bottom line, nothing should change
-//     // Note that this test is broken, due to the testing framework
-//     // implicitly entering a trailing newline. How to fix?
-//     test((
-//         "aaaaaa\nbbbbbb\ncccccc\ndd#[|d]#ddd",
-//         "<C-j><C-j>",
-//         "aaaaaa\nbbbbbb\ncccccc\ndd#[|d]#ddd",
-//     ))
-//     .await?;
-//     Ok(())
-// }
+#[tokio::test(flavor = "multi_thread")]
+async fn test_move_selection_single_selection_bottom_down() -> anyhow::Result<()> {
+    // If going down on the bottom line, nothing should change (the test framework adds a
+    // trailing newline; the empty "line" after it is not a line to swap with)
+    test((
+        "aaaaaa\nbbbbbb\ncccccc\ndd#[|d]#ddd",
+        "<C-j><C-j>",
+        "aaaaaa\nbbbbbb\ncccccc\ndd#[|d]#ddd",
+    ))
+    .await?;
+    Ok(())
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn test_move_selection_block_up() -> anyhow::Result<()> {
     test((
@@ -1060,6 +1316,158 @@ async fn test_move_two_cursors_down() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_move_two_cursors_on_one_line() -> anyhow::Result<()> {
+    test((
+        indoc! {"
+            aa#[|a]#a#(a|)#a
+            bbbbbb
+            cccccc
+            "},
+        "<C-j>",
+        indoc! {"
+            bbbbbb
+            aa#[|a]#a#(a|)#a
+            cccccc
+            "},
+    ))
+    .await?;
+    test((
+        indoc! {"
+            aaaaaa
+            bb#[|b]#b#(b|)#b
+            cccccc
+            "},
+        "<C-k>",
+        indoc! {"
+            bb#[|b]#b#(b|)#b
+            aaaaaa
+            cccccc
+            "},
+    ))
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_move_cursors_on_adjacent_lines() -> anyhow::Result<()> {
+    test((
+        indoc! {"
+            a#[|a]#aaaa
+            bbb#(b|)#bb
+            cccccc
+            dddddd
+            "},
+        "<C-j>",
+        indoc! {"
+            cccccc
+            a#[|a]#aaaa
+            bbb#(b|)#bb
+            dddddd
+            "},
+    ))
+    .await?;
+    test((
+        indoc! {"
+            aaaaaa
+            b#[|b]#bbbb
+            ccc#(c|)#cc
+            dddddd
+            "},
+        "<C-k>",
+        indoc! {"
+            b#[|b]#bbbb
+            ccc#(c|)#cc
+            aaaaaa
+            dddddd
+            "},
+    ))
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_move_cursors_with_one_at_the_document_edge() -> anyhow::Result<()> {
+    // The cursor on the first line stays, the other one still moves.
+    test((
+        indoc! {"
+            a#[|a]#aaaa
+            bbbbbb
+            ccc#(c|)#cc
+            dddddd
+            "},
+        "<C-k>",
+        indoc! {"
+            a#[|a]#aaaa
+            ccc#(c|)#cc
+            bbbbbb
+            dddddd
+            "},
+    ))
+    .await?;
+    // The cursor on the last line stays, the other one still moves.
+    test((
+        indoc! {"
+            aaaaaa
+            b#[|b]#bbbb
+            cccccc
+            ddd#(d|)#dd
+            "},
+        "<C-j>",
+        indoc! {"
+            aaaaaa
+            cccccc
+            b#[|b]#bbbb
+            ddd#(d|)#dd
+            "},
+    ))
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goto_word_with_an_empty_jump_label_alphabet_does_nothing() -> anyhow::Result<()> {
+    let mut config = helpers::test_config();
+    config.editor.jump_label_alphabet = Vec::new();
+    test_with_config(
+        AppBuilder::new().with_config(config),
+        ("#[|h]#ello world\n", "gw", "#[|h]#ello world\n"),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_errors_instead_of_overflowing() -> anyhow::Result<()> {
+    test((
+        "#[a|]# #(b|)# #(c|)#\n",
+        ":index --start 9 2<ret>",
+        "#[9|]# #(11|)# #(13|)#\n",
+    ))
+    .await?;
+    test((
+        "#[a|]# #(b|)# #(c|)#\n",
+        ":index --desc --pad --start 1 1<ret>",
+        "#[01|]# #(00|)# #(-1|)#\n",
+    ))
+    .await?;
+    test_key_sequence(
+        &mut AppBuilder::new()
+            .with_input_text("#[a|]# #(b|)#\n")
+            .build()?,
+        Some(":index --start 9223372036854775807<ret>"),
+        Some(&|app| {
+            assert_eq!("a b\n", helix_view::doc!(app.editor).text().to_string());
+            let (status, severity) = app.editor.get_status().unwrap();
+            assert!(status.contains("overflows"), "{status}");
+            assert_eq!(*severity, helix_view::editor::Severity::Error);
+        }),
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn align_selections_with_varying_columns() -> anyhow::Result<()> {
     test((
         indoc! {r"
@@ -1074,6 +1482,115 @@ async fn align_selections_with_varying_columns() -> anyhow::Result<()> {
             I    I  II IIIII
             I    I  II I
             I    I  II IIIII
+        "},
+    ))
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alt_r_replaces_every_selection_with_the_typed_text() -> anyhow::Result<()> {
+    test((
+        indoc! {"\
+            #[foo|]# bar #(foo|)#
+            "},
+        "<A-r>baz<ret>",
+        indoc! {"\
+            #[baz|]# bar #(baz|)#
+            "},
+    ))
+    .await?;
+
+    // an empty answer changes nothing, and it is a single undo step
+    test((
+        indoc! {"\
+            #[foo|]# bar #(foo|)#
+            "},
+        "<A-r>x<ret>u",
+        indoc! {"\
+            #[foo|]# bar #(foo|)#
+            "},
+    ))
+    .await?;
+    test((
+        indoc! {"\
+            #[foo|]# bar
+            "},
+        "<A-r><ret>",
+        indoc! {"\
+            #[foo|]# bar
+            "},
+    ))
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dot_repeats_alt_r_on_the_new_selections() -> anyhow::Result<()> {
+    let mut app = AppBuilder::new()
+        .with_input_text("#[aaa|]# bbb ccc\n")
+        .build()?;
+
+    // The repeat state is stored by a job callback, so each step lets the event loop run.
+    test_key_sequences(
+        &mut app,
+        vec![
+            (Some("<A-r>X<ret><esc>"), None),
+            (Some("/bbb<ret>"), None),
+            (
+                Some("."),
+                Some(&|app| {
+                    let doc = helix_view::doc!(app.editor);
+                    assert_eq!("X X ccc\n", doc.text().to_string());
+                }),
+            ),
+        ],
+        false,
+    )
+    .await
+}
+
+/// Two `:set` in a row both apply: each built on the settings in use, which the first had not
+/// changed yet, so the second undid it.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_changed_in_a_row_all_apply() -> anyhow::Result<()> {
+    let mut app = helpers::AppBuilder::new().build()?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(windows)]
+    use crossterm::event::{Event, KeyEvent};
+    #[cfg(not(windows))]
+    use termina::event::{Event, KeyEvent};
+    let keys = ":set text-width 50<ret>:toggle cursorline<ret>:set scrolloff.vertical 2<ret>";
+    for key in helix_view::input::parse_macro(keys)? {
+        tx.send(Ok(Event::Key(KeyEvent::from(key))))?;
+    }
+    let mut rx = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    app.event_loop_until_idle(&mut rx).await;
+
+    let config = app.editor.config();
+    let (width, cursorline, scrolloff): (usize, bool, usize) = (
+        config.text_width,
+        config.cursorline,
+        config.scrolloff.vertical,
+    );
+    assert_eq!((width, cursorline, scrolloff), (50, true, 2));
+    assert!(app.editor.pending_config.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reflow_selections_in_one_paragraph() -> anyhow::Result<()> {
+    test((
+        indoc! {"\
+            #[a|]# b c d e
+            f #(g|)# h
+        "},
+        ":reflow 5<ret>",
+        indoc! {"\
+            #[a|]# b c
+            d e f
+            #(g|)# h
         "},
     ))
     .await?;

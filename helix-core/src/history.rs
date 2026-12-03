@@ -2,7 +2,7 @@ use crate::{Assoc, ChangeSet, Range, Rope, Selection, Transaction};
 use regex::Regex;
 use std::num::NonZeroUsize;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -47,7 +47,7 @@ pub struct State {
 ///    delete, we also store an inversion of the transaction.
 ///
 /// Using time to navigate the history: <https://github.com/helix-editor/helix/pull/194>
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct History {
     revisions: Vec<Revision>,
     current: usize,
@@ -140,9 +140,10 @@ impl History {
             return None;
         }
 
-        let current_revision = &self.revisions[self.current];
-        self.current = current_revision.parent;
-        Some(&current_revision.inversion)
+        let previous = self.current;
+        self.current = self.revisions[previous].parent;
+        self.revisions[self.current].last_child = NonZeroUsize::new(previous);
+        Some(&self.revisions[previous].inversion)
     }
 
     /// Redo the last edit.
@@ -385,10 +386,533 @@ impl std::str::FromStr for UndoKind {
     }
 }
 
+/// What a revision changed, for showing the history (the undo tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionSummary {
+    /// Chars inserted and deleted.
+    pub inserted_chars: usize,
+    pub deleted_chars: usize,
+    /// Line breaks inserted and deleted.
+    pub inserted_lines: usize,
+    pub deleted_lines: usize,
+    /// The start of the text inserted (or, when nothing was, deleted), on one line.
+    pub excerpt: String,
+}
+
+/// A row of the undo tree: the drawing in front of it (`├─`, `│ `) and the revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub prefix: String,
+    pub revision: usize,
+}
+
+/// The longest excerpt kept in a [`RevisionSummary`], in chars.
+const EXCERPT_CHARS: usize = 60;
+
+impl History {
+    /// How many revisions there are, the root (the text before any edit) included.
+    pub fn revision_count(&self) -> usize {
+        self.revisions.len()
+    }
+
+    /// The revision `revision` was made from (the root's is itself).
+    pub fn parent(&self, revision: usize) -> usize {
+        self.revisions.get(revision).map_or(0, |r| r.parent)
+    }
+
+    /// When `revision` was made.
+    pub fn timestamp(&self, revision: usize) -> Option<Instant> {
+        self.revisions.get(revision).map(|r| r.timestamp)
+    }
+
+    /// What `revision` changed (nothing for the root).
+    pub fn summary(&self, revision: usize) -> RevisionSummary {
+        let mut summary = RevisionSummary {
+            inserted_chars: 0,
+            deleted_chars: 0,
+            inserted_lines: 0,
+            deleted_lines: 0,
+            excerpt: String::new(),
+        };
+        let Some(revision) = self.revisions.get(revision).filter(|_| revision > 0) else {
+            return summary;
+        };
+        let mut inserted = String::new();
+        let mut deleted = String::new();
+        let tally =
+            |transaction: &Transaction, chars: &mut usize, lines: &mut usize, text: &mut String| {
+                for operation in transaction.changes().changes() {
+                    if let crate::Operation::Insert(fragment) = operation {
+                        *chars += fragment.chars().count();
+                        *lines += fragment.matches('\n').count();
+                        if text.chars().count() < EXCERPT_CHARS {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(fragment);
+                        }
+                    }
+                }
+            };
+        tally(
+            &revision.transaction,
+            &mut summary.inserted_chars,
+            &mut summary.inserted_lines,
+            &mut inserted,
+        );
+        // The inversion inserts what the revision deleted.
+        tally(
+            &revision.inversion,
+            &mut summary.deleted_chars,
+            &mut summary.deleted_lines,
+            &mut deleted,
+        );
+        let text = if inserted.trim().is_empty() {
+            deleted
+        } else {
+            inserted
+        };
+        summary.excerpt = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(EXCERPT_CHARS)
+            .collect();
+        summary
+    }
+
+    /// The revisions in the order the undo tree shows them, each with the drawing in front of
+    /// it: from the root down, a revision followed by the branches left behind from it
+    /// (indented, `├─`), then by the revision redo goes to (its last child), at the same
+    /// level. A history without undos is one column.
+    pub fn tree_rows(&self) -> Vec<TreeRow> {
+        let count = self.revisions.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (index, revision) in self.revisions.iter().enumerate().skip(1) {
+            children[revision.parent].push(index);
+        }
+        let mut rows = Vec::with_capacity(count);
+        // (revision, prefix of its own row, prefix of the rows under it); a stack, not
+        // recursion: a long history is a deep tree.
+        let mut stack = vec![(0usize, String::new(), String::new())];
+        while let Some((revision, first, rest)) = stack.pop() {
+            rows.push(TreeRow {
+                prefix: first,
+                revision,
+            });
+            let main = self.revisions[revision].last_child.map(NonZeroUsize::get);
+            if let Some(main) = main {
+                stack.push((main, rest.clone(), rest.clone()));
+            }
+            // pushed last so they come first; the oldest branch at the top
+            for &branch in children[revision].iter().rev() {
+                if Some(branch) != main {
+                    stack.push((branch, format!("{rest}├─"), format!("{rest}│ ")));
+                }
+            }
+        }
+        rows
+    }
+
+    /// The transactions that turn the text of the current revision into that of `revision`
+    /// (undoing up to their common ancestor, then redoing down), which becomes the current
+    /// one. Nothing for a revision that doesn't exist.
+    /// The chars `revision` changed, in the text of that revision (`to` exclusive): from the
+    /// first change to the end of the last. `None` for the root, or a revision that changed
+    /// nothing.
+    pub fn changed_range(&self, revision: usize) -> Option<(usize, usize)> {
+        let revision = self.revisions.get(revision).filter(|_| revision > 0)?;
+        let mut delta: isize = 0;
+        let mut range: Option<(usize, usize)> = None;
+        for (from, to, text) in revision.transaction.changes().changes_iter() {
+            let inserted = text.map_or(0, |text| text.chars().count());
+            let new_from = (from as isize + delta) as usize;
+            let new_to = new_from + inserted;
+            delta += inserted as isize - (to - from) as isize;
+            range = Some(match range {
+                None => (new_from, new_to),
+                Some((start, _)) => (start, new_to),
+            });
+        }
+        range
+    }
+
+    pub fn jump_to_revision(&mut self, revision: usize) -> Vec<Transaction> {
+        if revision >= self.revisions.len() {
+            return Vec::new();
+        }
+        self.jump_to(revision)
+    }
+}
+
+/// The undo history of a buffer in a form that can be written to disk (persistent undo):
+/// [`History::to_saved`] makes it, [`History::from_saved`] turns it back into a history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedHistory {
+    revisions: Vec<SavedRevision>,
+    current: usize,
+    /// When it was saved (seconds since the Unix epoch), for the revisions' times.
+    saved_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedRevision {
+    parent: usize,
+    last_child: Option<usize>,
+    transaction: SavedTransaction,
+    inversion: SavedTransaction,
+    /// How long before `saved_at` the revision was made, in milliseconds.
+    age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedTransaction {
+    changes: Vec<SavedOperation>,
+    selection: Option<Selection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum SavedOperation {
+    Retain(usize),
+    Delete(usize),
+    Insert(String),
+}
+
+impl SavedTransaction {
+    fn new(transaction: &Transaction) -> Self {
+        use crate::Operation;
+        Self {
+            changes: transaction
+                .changes()
+                .changes()
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Retain(n) => SavedOperation::Retain(*n),
+                    Operation::Delete(n) => SavedOperation::Delete(*n),
+                    Operation::Insert(text) => SavedOperation::Insert(text.to_string()),
+                })
+                .collect(),
+            selection: transaction.selection().cloned(),
+        }
+    }
+
+    fn transaction(&self) -> Transaction {
+        let mut changes = ChangeSet::with_capacity(self.changes.len());
+        for operation in &self.changes {
+            match operation {
+                SavedOperation::Retain(n) => changes.retain(*n),
+                SavedOperation::Delete(n) => changes.delete(*n),
+                SavedOperation::Insert(text) => changes.insert(text.as_str().into()),
+            }
+        }
+        let transaction = Transaction::from(changes);
+        match &self.selection {
+            Some(selection) => transaction.with_selection(selection.clone()),
+            None => transaction,
+        }
+    }
+}
+
+impl SavedHistory {
+    /// The number of revisions, the root included.
+    pub fn len(&self) -> usize {
+        self.revisions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.revisions.is_empty()
+    }
+}
+
+impl History {
+    /// The history in a form that can be written to disk.
+    pub fn to_saved(&self) -> SavedHistory {
+        let now = Instant::now();
+        SavedHistory {
+            revisions: self
+                .revisions
+                .iter()
+                .map(|revision| SavedRevision {
+                    parent: revision.parent,
+                    last_child: revision.last_child.map(NonZeroUsize::get),
+                    transaction: SavedTransaction::new(&revision.transaction),
+                    inversion: SavedTransaction::new(&revision.inversion),
+                    age_ms: now
+                        .saturating_duration_since(revision.timestamp)
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                })
+                .collect(),
+            current: self.current,
+            saved_at: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        }
+    }
+
+    /// The history `saved` was made from, for a document of `doc_len` chars that is in the
+    /// state of its current revision. `None` when it doesn't fit: revisions out of order, or
+    /// changes whose lengths don't follow each other or the document.
+    pub fn from_saved(saved: &SavedHistory, doc_len: usize) -> Option<History> {
+        let count = saved.revisions.len();
+        if count == 0 || saved.current >= count {
+            return None;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // how long ago it was saved
+        let since_saved = Duration::from_secs(now_secs.saturating_sub(saved.saved_at));
+        let now = Instant::now();
+
+        let mut revisions: Vec<Revision> = Vec::with_capacity(count);
+        for (index, revision) in saved.revisions.iter().enumerate() {
+            if index > 0 && revision.parent >= index {
+                return None;
+            }
+            let last_child = match revision.last_child {
+                None => None,
+                Some(child) if child > index && child < count => NonZeroUsize::new(child),
+                Some(_) => return None,
+            };
+            let age = since_saved + Duration::from_millis(revision.age_ms);
+            revisions.push(Revision {
+                parent: if index == 0 { 0 } else { revision.parent },
+                last_child,
+                transaction: revision.transaction.transaction(),
+                inversion: revision.inversion.transaction(),
+                timestamp: now.checked_sub(age).unwrap_or(now),
+            });
+        }
+
+        // The length of the document at each revision; the root's is that of the changes
+        // made from it.
+        let mut len_at = vec![None; count];
+        for index in 1..count {
+            let revision = &revisions[index];
+            let (before, after) = (
+                revision.transaction.changes().len(),
+                revision.transaction.changes().len_after(),
+            );
+            let inversion = revision.inversion.changes();
+            if inversion.len() != after || inversion.len_after() != before {
+                return None;
+            }
+            match len_at[revision.parent] {
+                Some(len) if len != before => return None,
+                Some(_) => {}
+                None if revision.parent == 0 => len_at[0] = Some(before),
+                None => return None,
+            }
+            len_at[index] = Some(after);
+        }
+        if len_at[saved.current].unwrap_or(doc_len) != doc_len {
+            return None;
+        }
+
+        Some(History {
+            revisions,
+            current: saved.current,
+        })
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::Selection;
+
+    /// A history of three edits with a branch: "hello" -> "hello world" -> "hello there",
+    /// undo, -> "hello you".
+    fn branched_history() -> (History, State) {
+        let mut history = History::default();
+        let mut state = State {
+            doc: Rope::from("hello"),
+            selection: Selection::point(0),
+        };
+        let edit = |history: &mut History, state: &mut State, from, to, text: &str| {
+            let transaction =
+                Transaction::change(&state.doc, std::iter::once((from, to, Some(text.into()))));
+            history.commit_revision(&transaction, state);
+            transaction.apply(&mut state.doc);
+        };
+        edit(&mut history, &mut state, 5, 5, " world");
+        edit(&mut history, &mut state, 6, 11, "there");
+        if let Some(undo) = history.undo() {
+            undo.apply(&mut state.doc);
+        }
+        edit(&mut history, &mut state, 6, 11, "you");
+        (history, state)
+    }
+
+    #[test]
+    fn the_tree_shows_branches_indented_and_the_redo_path_in_line() {
+        // 0 -> 1 -> 2, undo to 1, -> 3 (the redo path), undo to 0, -> 4 (the redo path)
+        let (mut history, mut state) = branched_history();
+        for transaction in history.jump_to_revision(0) {
+            assert!(transaction.apply(&mut state.doc));
+        }
+        assert_eq!(state.doc, "hello");
+        let transaction =
+            Transaction::change(&state.doc, std::iter::once((0, 0, Some("oh ".into()))));
+        history.commit_revision(&transaction, &state);
+        assert!(transaction.apply(&mut state.doc));
+
+        let rows: Vec<(String, usize)> = history
+            .tree_rows()
+            .into_iter()
+            .map(|row| (row.prefix, row.revision))
+            .collect();
+        let expected: Vec<(String, usize)> = vec![
+            ("".into(), 0),
+            ("├─".into(), 1),
+            ("│ ├─".into(), 2),
+            ("│ ".into(), 3),
+            ("".into(), 4),
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(history.revision_count(), 5_usize);
+        assert_eq!(history.parent(3), 1_usize);
+    }
+
+    #[test]
+    fn a_long_history_is_one_column_and_does_not_recurse() {
+        let mut history = History::default();
+        let mut state = State {
+            doc: Rope::from(""),
+            selection: Selection::point(0),
+        };
+        for _ in 0..20_000 {
+            let end = state.doc.len_chars();
+            let transaction =
+                Transaction::change(&state.doc, std::iter::once((end, end, Some("x".into()))));
+            history.commit_revision(&transaction, &state);
+            assert!(transaction.apply(&mut state.doc));
+        }
+        let rows = history.tree_rows();
+        assert_eq!(rows.len(), 20_001_usize);
+        assert!(rows.iter().all(|row| row.prefix.is_empty()));
+        let order: Vec<usize> = rows.iter().map(|row| row.revision).collect();
+        assert_eq!(order, (0..20_001).collect::<Vec<usize>>());
+    }
+
+    #[test]
+    fn a_summary_counts_what_was_inserted_and_deleted() {
+        let (history, _) = branched_history();
+        // revision 3: " world" -> " you" (deleted "world", inserted "you")
+        let summary: RevisionSummary = history.summary(3);
+        assert_eq!(summary.inserted_chars, 3_usize);
+        assert_eq!(summary.deleted_chars, 5_usize);
+        assert_eq!(
+            (summary.inserted_lines, summary.deleted_lines),
+            (0_usize, 0_usize)
+        );
+        assert_eq!(summary.excerpt, "you".to_string());
+        assert_eq!(history.summary(0).excerpt, String::new());
+        assert_eq!(history.summary(99).inserted_chars, 0_usize);
+    }
+
+    #[test]
+    fn the_range_a_revision_changed_is_in_its_own_text() {
+        let (history, _) = branched_history();
+        // revision 3: "hello world" -> "hello you": "you" is chars 6..9 of its text
+        assert_eq!(history.changed_range(3), Some((6_usize, 9_usize)));
+        assert_eq!(history.changed_range(0), None);
+        assert_eq!(history.changed_range(99), None);
+    }
+
+    #[test]
+    fn jumping_to_a_revision_goes_through_the_common_ancestor() {
+        let (mut history, mut state) = branched_history();
+        // from 3 ("hello you") to 2 ("hello there"), on the other branch
+        for transaction in history.jump_to_revision(2) {
+            assert!(transaction.apply(&mut state.doc));
+        }
+        assert_eq!(state.doc, "hello there");
+        assert_eq!(history.current_revision(), 2_usize);
+        assert!(history.jump_to_revision(42).is_empty());
+        assert_eq!(history.current_revision(), 2_usize);
+    }
+
+    #[test]
+    fn a_saved_history_comes_back_whole() {
+        let (history, mut state) = branched_history();
+        assert_eq!(state.doc, "hello you");
+        let saved: SavedHistory = history.to_saved();
+        assert_eq!(saved.len(), 4_usize, "the root and three revisions");
+
+        let mut restored = History::from_saved(&saved, state.doc.len_chars()).expect("it fits");
+        assert_eq!(restored.current_revision(), 3_usize);
+        assert_eq!(restored.to_saved().revisions, saved.revisions);
+
+        // undo twice: back to "hello", redo goes down the last branch again
+        for expected in ["hello world", "hello"] {
+            let undo = restored.undo().expect("an undo").clone();
+            assert!(undo.apply(&mut state.doc));
+            assert_eq!(state.doc, expected);
+        }
+        assert!(restored.undo().is_none(), "at the root");
+        let redo = restored.redo().expect("a redo").clone();
+        assert!(redo.apply(&mut state.doc));
+        assert_eq!(state.doc, "hello world");
+        // the other branch is still there, by time
+        let later = restored.later(UndoKind::Steps(2));
+        for transaction in later {
+            assert!(transaction.apply(&mut state.doc));
+        }
+        assert_eq!(state.doc, "hello you");
+    }
+
+    #[test]
+    fn a_saved_history_survives_serialization_and_keeps_its_times() {
+        let (history, state) = branched_history();
+        let bytes = serde_json::to_vec(&history.to_saved()).unwrap();
+        let saved: SavedHistory = serde_json::from_slice(&bytes).unwrap();
+        let restored = History::from_saved(&saved, state.doc.len_chars()).unwrap();
+        let ages: Vec<bool> = restored
+            .revisions
+            .iter()
+            .map(|revision| revision.timestamp <= Instant::now())
+            .collect();
+        assert_eq!(ages, vec![true; 4]);
+    }
+
+    #[test]
+    fn a_history_that_does_not_fit_is_refused() {
+        let (history, state) = branched_history();
+        let saved = history.to_saved();
+        let len = state.doc.len_chars();
+        // another document length
+        assert!(History::from_saved(&saved, len + 1).is_none());
+        // a current revision out of range
+        let mut bad = saved.clone();
+        bad.current = 9;
+        assert!(History::from_saved(&bad, len).is_none());
+        // a parent after its child
+        let mut bad = saved.clone();
+        bad.revisions[1].parent = 2;
+        assert!(History::from_saved(&bad, len).is_none());
+        // a change whose length doesn't follow its parent's
+        let mut bad = saved.clone();
+        bad.revisions[2]
+            .transaction
+            .changes
+            .insert(0, SavedOperation::Retain(3));
+        assert!(History::from_saved(&bad, len).is_none());
+        // nothing at all
+        let mut bad = saved;
+        bad.revisions.clear();
+        assert!(History::from_saved(&bad, len).is_none());
+        // an empty history fits any document
+        let empty = History::default().to_saved();
+        let restored: Option<History> = History::from_saved(&empty, 42);
+        assert_eq!(
+            restored.map(|history| history.current_revision()),
+            Some(0_usize)
+        );
+    }
 
     #[test]
     fn test_undo_redo() {
@@ -630,5 +1154,36 @@ mod test {
             "1 minute 18446744073709551615 seconds".parse::<UndoKind>(),
             Err("duration too large".to_string())
         );
+    }
+
+    #[test]
+    fn redo_after_earlier_restores_the_undone_branch() {
+        let mut history = History::default();
+        let mut state = State {
+            doc: Rope::from("a"),
+            selection: Selection::point(0),
+        };
+        fn append(history: &mut History, state: &mut State, text: &str) {
+            let end = state.doc.len_chars();
+            let txn = Transaction::change(&state.doc, [(end, end, Some(text.into()))].into_iter());
+            history.commit_revision(&txn, state);
+            txn.apply(&mut state.doc);
+        }
+        fn apply(state: &mut State, txn: Option<&Transaction>) {
+            txn.unwrap().apply(&mut state.doc);
+        }
+
+        append(&mut history, &mut state, "b");
+        append(&mut history, &mut state, "c");
+        apply(&mut state, history.undo());
+        append(&mut history, &mut state, "d");
+        for txn in history.earlier(UndoKind::Steps(1)) {
+            txn.apply(&mut state.doc);
+        }
+        assert_eq!(state.doc, "abc");
+
+        apply(&mut state, history.undo());
+        apply(&mut state, history.redo());
+        assert_eq!(state.doc, "abc");
     }
 }

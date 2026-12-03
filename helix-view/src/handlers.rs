@@ -26,6 +26,8 @@ pub struct BlameEvent {
     /// If this field is set, when we obtain the blame for the file we will
     /// show blame for this line in the status line
     pub line: Option<u32>,
+    /// Show the commit details of `line` in a popup rather than the status line.
+    pub popup: bool,
 }
 
 #[derive(Debug)]
@@ -42,9 +44,11 @@ pub struct Handlers {
     pub auto_save: Sender<AutoSaveEvent>,
     pub auto_reload: Sender<AutoReloadEvent>,
     pub document_colors: Sender<lsp::DocumentColorsEvent>,
+    pub inline_completion: Sender<lsp::InlineCompletionEvent>,
     pub document_symbols: Sender<lsp::DocumentSymbolsEvent>,
     pub blame: Sender<BlameEvent>,
     pub document_links: Sender<lsp::DocumentLinksEvent>,
+    pub code_lenses: Sender<lsp::CodeLensesEvent>,
     pub word_index: word_index::Handler,
     pub pull_diagnostics: Sender<lsp::PullDiagnosticsEvent>,
     pub pull_all_documents_diagnostics: Sender<lsp::PullAllDocumentsDiagnosticsEvent>,

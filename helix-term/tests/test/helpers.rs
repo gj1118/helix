@@ -11,7 +11,7 @@ use helix_loader::workspace_trust::WorkspaceTrust;
 use helix_term::{application::Application, args::Args, config::Config, keymap::merge_keys};
 use helix_view::{
     current_ref, doc,
-    editor::{ImplicitTrustLevelConfig, WordCompletion, WorkspaceTrustConfig},
+    editor::{WordCompletion, WorkspaceTrustConfig},
     input::parse_macro,
     Editor,
 };
@@ -316,7 +316,14 @@ pub fn test_editor_config() -> helix_view::editor::Config {
         },
         // Trust everything implicitly so tests don't hit popups.
         workspace_trust: WorkspaceTrustConfig {
-            level: ImplicitTrustLevelConfig::Insecure,
+            level: helix_loader::workspace_trust::ImplicitTrustLevel::Insecure,
+            ..Default::default()
+        },
+        // The diff connector drawn with cells, wherever the tests run: `auto` would draw it as
+        // an image (blank cells) in a terminal with the kitty graphics protocol and a true
+        // color theme (kitty, Ghostty).
+        diff: helix_view::diff_view::DiffConfig {
+            connector_graphics: helix_view::diff_view::ConnectorGraphics::Cells,
             ..Default::default()
         },
         ..Default::default()
@@ -351,6 +358,7 @@ pub struct AppBuilder {
     config: Config,
     syn_loader: helix_core::syntax::Loader,
     input: Option<(String, Selection)>,
+    file_history: bool,
 }
 
 impl Default for AppBuilder {
@@ -360,6 +368,7 @@ impl Default for AppBuilder {
             config: test_config(),
             syn_loader: test_syntax_loader(None),
             input: None,
+            file_history: false,
         }
     }
 }
@@ -397,6 +406,19 @@ impl AppBuilder {
         self
     }
 
+    /// Uses the file history (`[editor.persistence] old-files`, as configured): files open
+    /// where their cursor was in an earlier test opening them. Without it, `old-files` is off.
+    pub fn with_file_history(mut self) -> Self {
+        self.file_history = true;
+        self
+    }
+
+    /// Changes the command line arguments (`hx --diff`, ...).
+    pub fn with_args(mut self, change: impl FnOnce(&mut Args)) -> Self {
+        change(&mut self.args);
+        self
+    }
+
     pub fn build(self) -> anyhow::Result<Application> {
         if let Some(path) = &self.args.working_directory {
             bail!("Changing the working directory to {path:?} is not yet supported for integration tests");
@@ -406,9 +428,22 @@ impl AppBuilder {
             bail!("Having the directory {path:?} in args.files[0] is not yet supported for integration tests");
         }
 
+        // The recent files of a test never go to the user's (in their cache directory): not
+        // noted, unless the test picked a file for them.
+        let mut config = self.config;
+        let recent = &mut config.editor.recent_picker;
+        if recent.recents_path == helix_loader::default_recents_file() {
+            recent.enable = false;
+        }
+        // A file opened again in a test (a second app on the same file) starts at its start,
+        // not where an earlier test left it: no file history unless the test asks for one.
+        if !self.file_history {
+            config.editor.persistence.old_files = false;
+        }
+
         let mut app = Application::new(
             self.args,
-            self.config,
+            config,
             self.syn_loader,
             WorkspaceTrust::fully_trusted(),
         )?;
@@ -429,9 +464,45 @@ impl AppBuilder {
     }
 }
 
+/// The events of the keys of `keys`, a key macro (`"ihello<esc>"`).
+pub fn key_events(keys: &str) -> Vec<Event> {
+    parse_macro(keys)
+        .expect("a valid key macro")
+        .into_iter()
+        .map(|key| Event::Key(KeyEvent::from(key)))
+        .collect()
+}
+
+/// Sends `events` to `app` and runs it until it is idle (without any, a frame passes).
+pub async fn send_events(app: &mut Application, events: Vec<Event>) -> anyhow::Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    for event in events {
+        tx.send(Ok(event))?;
+    }
+    app.event_loop_until_idle(&mut UnboundedReceiverStream::new(rx))
+        .await;
+    Ok(())
+}
+
+/// Sends the keys of `keys` (see [`key_events`]) and runs `app` until it is idle.
+pub async fn send_keys(app: &mut Application, keys: &str) -> anyhow::Result<()> {
+    send_events(app, key_events(keys)).await
+}
+
+/// Quits `app` (`:q!`, out of any mode or popup first) and checks that it closes cleanly.
+pub async fn quit(mut app: Application) -> anyhow::Result<()> {
+    send_keys(&mut app, "<esc><esc>:q!<ret>").await?;
+    let errors = app.close().await;
+    anyhow::ensure!(errors.is_empty(), "errors closing the app: {errors:?}");
+    Ok(())
+}
+
 pub async fn run_event_loop_until_idle(app: &mut Application) {
-    let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut rx_stream = UnboundedReceiverStream::new(rx);
+    // The loop returns on the idle timer, which it clears when it fires: without arming it
+    // again, a call with no event to handle (after one that returned idle) would wait forever.
+    app.editor.reset_idle_timer();
     app.event_loop_until_idle(&mut rx_stream).await;
 }
 

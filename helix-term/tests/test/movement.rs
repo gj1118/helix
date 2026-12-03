@@ -897,3 +897,122 @@ async fn tree_sitter_motions_work_across_injections() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// `mix` / `max` select inside / around the (X)HTML element (`x` is a textobject key in `mi`
+/// and `ma`, not a pair character), and the other keys still fall back to pairs.
+#[tokio::test(flavor = "multi_thread")]
+async fn match_inside_and_around_select_xml_elements() -> anyhow::Result<()> {
+    for (input, keys, output) in [
+        (
+            "<div><p>#[h|]#ello</p></div>",
+            "mix",
+            "<div><p>#[hello|]#</p></div>",
+        ),
+        (
+            "<div><p>#[h|]#ello</p></div>",
+            "max",
+            "<div>#[<p>hello</p>|]#</div>",
+        ),
+        (
+            "<div><p>hello</p>#[<|]#br/></div>",
+            "max",
+            "<div><p>hello</p>#[<br/>|]#</div>",
+        ),
+        ("<div>(#[h|]#ello)</div>", "mi(", "<div>(#[hello|]#)</div>"),
+    ] {
+        test_with_config(
+            AppBuilder::new().with_file("foo.html", None),
+            (input, keys, output),
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A huge count on `n` doesn't run the search that many times (it would hang the editor): it
+/// stops going round the matches once the result is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_next_with_a_huge_count() -> anyhow::Result<()> {
+    // `/foo` goes to the second match; `n` then lands on match (1 + count) % 3 and `N` on
+    // match (1 - count) % 3.
+    test((
+        "#[f|]#oo\nfoo\nfoo\n",
+        "/foo<ret>5n",
+        "#[foo|]#\nfoo\nfoo\n",
+    ))
+    .await?;
+    test((
+        "#[f|]#oo\nfoo\nfoo\n",
+        "/foo<ret>99999999n",
+        "foo\n#[foo|]#\nfoo\n",
+    ))
+    .await?;
+    test((
+        "#[f|]#oo\nfoo\nfoo\n",
+        "/foo<ret>99999998N",
+        "foo\nfoo\n#[foo|]#\n",
+    ))
+    .await
+}
+
+/// `t` and `f` with the cursor on the last character (the final line ending): nothing to find
+/// after it, the cursor stays (it used to search from past the end and panic).
+#[tokio::test(flavor = "multi_thread")]
+async fn find_char_from_the_last_character() -> anyhow::Result<()> {
+    for keys in ["ta", "fa", "tx", "2ta"] {
+        test(("ab#[\n|]#", keys, "ab#[\n|]#")).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_abort_after_async_edit() -> anyhow::Result<()> {
+    test_key_sequences(
+        &mut AppBuilder::new()
+            .with_input_text("one\ntwo #[x|]#\n")
+            .build()?,
+        vec![
+            (
+                Some("/"),
+                Some(&|_| {
+                    // Simulate a formatter changing the document while the search prompt is open.
+                    helix_term::job::dispatch_blocking(|editor, _| {
+                        let (view, doc) = helix_view::current!(editor);
+                        let transaction = helix_core::Transaction::change(
+                            doc.text(),
+                            std::iter::once((0, 4, None)),
+                        );
+                        doc.apply(&transaction, view.id);
+                        doc.append_changes_to_history(view);
+                    });
+                }),
+            ),
+            (None, None),
+            (
+                Some("<esc>"),
+                Some(&|app| {
+                    let (view, doc) = helix_view::current_ref!(app.editor);
+                    assert_eq!(doc.text(), "two x\n");
+                    assert_eq!(doc.selection(view.id), &Selection::single(4, 5));
+                }),
+            ),
+        ],
+        false,
+    )
+    .await
+}
+
+// After an edit, `A-i` must not restore an `A-o` history range from before the edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn shrink_selection_after_edit() -> anyhow::Result<()> {
+    test_with_config(
+        AppBuilder::new().with_file("foo.rs", None),
+        (
+            "let x = foo(#[b|]#ar);\n",
+            "<A-o>ggIzzzz<esc>%<A-i>",
+            "#[zzzzlet x = foo(bar);|]#\n",
+        ),
+    )
+    .await
+}

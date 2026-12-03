@@ -44,15 +44,21 @@ impl FileBlame {
         // So when our cursor is on the 10th added line or earlier, blame_line will be 0. This means
         // the blame will be incorrect. But that's fine, because when the cursor_line is on some hunk,
         // we can show to the user nothing at all. This is detected in the editor
-        let blame_line = line.saturating_sub(inserted_lines) + removed_lines;
-        let repo = self.repo.to_thread_local();
+        let blame_line = line
+            .saturating_sub(inserted_lines)
+            .saturating_add(removed_lines);
 
         let mut blame = self.blame.lock();
         let line_blame_unit = blame.get_mut(&blame_line);
 
+        // Made only on the slow path: this runs for every visible line at every render.
+        let repo;
         let commit = match line_blame_unit {
             // Slow path: This is the first time we're trying to get the blame for this line
-            Some(LineBlameUnit::Unprocessed(object_id)) => repo.find_commit(*object_id).ok(),
+            Some(LineBlameUnit::Unprocessed(object_id)) => {
+                repo = self.repo.to_thread_local();
+                repo.find_commit(*object_id).ok()
+            }
             // Fast path: We've already processed this line before so we don't need to
             // search all of the repo's commits to compute the blame
             Some(LineBlameUnit::Processed(line_blame)) => return line_blame.clone(),
@@ -68,6 +74,7 @@ impl FileBlame {
             commit_hash: commit
                 .as_ref()
                 .and_then(|c| c.short_id().map(|id| id.to_string()).ok()),
+            full_commit_hash: commit.as_ref().map(|c| c.id().to_string()),
             author_name: author.map(|a| a.name.to_string()),
             author_email: author.map(|a| a.email.to_string()),
             commit_date: time.and_then(|time| time.format(gix::date::time::format::SHORT).ok()),
@@ -88,9 +95,14 @@ impl FileBlame {
     }
 
     /// Compute blame for this file (expensive)
-    pub fn try_new(file: PathBuf) -> Result<Self> {
+    /// `trust_full` is the workspace-trust decision for the file's workspace: without
+    /// it the repository is opened with reduced trust.
+    pub fn try_new(file: PathBuf, trust_full: bool) -> Result<Self> {
+        // Like the diff base: a file reached through a link is blamed where it really is,
+        // in the repository it belongs to.
+        let file = gix::path::realpath(&file).context("resolve symlinks")?;
         let thread_safe_repo =
-            open_repo(get_repo_dir(&file)?, true).context("Failed to open git repo")?;
+            open_repo(get_repo_dir(&file)?, trust_full).context("Failed to open git repo")?;
         let repo = thread_safe_repo.to_thread_local();
         let head = repo.head()?.peel_to_commit()?.id;
 
@@ -103,10 +115,11 @@ impl FileBlame {
             // NOTE: bstr always uses unix separators `/`, even on
             // Windows which uses the `\` separator
             &gix::path::to_unix_separators_on_windows(gix::path::try_into_bstr(
+                // The work tree, not the git dir's parent: those differ for linked
+                // worktrees, submodules and separate git dirs.
                 file.strip_prefix(
-                    repo.path()
-                        .parent()
-                        .context("Could not get the parent path of the repo")?,
+                    repo.workdir()
+                        .context("Could not get the work tree of the repo")?,
                 )?,
             )?),
             gix::blame::Options::default(),
@@ -130,7 +143,10 @@ impl FileBlame {
 
 #[derive(Clone, PartialEq, PartialOrd, Ord, Eq, Debug)]
 pub struct LineBlame {
+    /// The abbreviated hash shown in the inline blame.
     commit_hash: Option<String>,
+    /// The full hash, for the details popup.
+    full_commit_hash: Option<String>,
     author_name: Option<String>,
     author_email: Option<String>,
     commit_date: Option<String>,
@@ -146,7 +162,47 @@ pub struct LineBlame {
     time_ago: Option<String>,
 }
 
+/// The full details of the commit that last changed a line.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct BlameDetails {
+    pub commit: Option<String>,
+    pub author: Option<String>,
+    pub email: Option<String>,
+    pub date: Option<String>,
+    pub time_ago: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+impl BlameDetails {
+    /// The whole commit message: title, a blank line, then the body.
+    pub fn message(&self) -> String {
+        match (self.title.as_deref(), self.body.as_deref()) {
+            (Some(title), Some(body)) if !body.trim().is_empty() => {
+                format!("{}\n\n{}", title.trim_end(), body.trim())
+            }
+            (Some(title), _) => title.trim_end().to_owned(),
+            (None, Some(body)) => body.trim().to_owned(),
+            (None, None) => String::new(),
+        }
+    }
+}
+
 impl LineBlame {
+    pub fn details(&self) -> BlameDetails {
+        BlameDetails {
+            commit: self.full_commit_hash.clone(),
+            author: self.author_name.clone(),
+            email: self.author_email.clone(),
+            date: self.commit_date.clone(),
+            time_ago: self.time_stamp.map(|(utc_seconds, timezone_offset)| {
+                helix_stdx::time::format_relative_time(utc_seconds, timezone_offset)
+            }),
+            title: self.commit_title.clone(),
+            body: self.commit_body.clone(),
+        }
+    }
+
     /// Longest variable is: `time-ago` (and `message`)
     // this is just to reduce allocation by a little bit by specifying the max size we would expect a
     // variable to be up-front. This function is called every render.
@@ -250,6 +306,31 @@ impl LineBlame {
         }
 
         line_blame
+    }
+}
+
+#[cfg(test)]
+mod details_test {
+    use super::BlameDetails;
+
+    fn details(title: Option<&str>, body: Option<&str>) -> BlameDetails {
+        BlameDetails {
+            title: title.map(str::to_owned),
+            body: body.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn message_joins_title_and_body() {
+        assert_eq!(
+            details(Some("Fix it"), Some("Because.\n")).message(),
+            "Fix it\n\nBecause."
+        );
+        assert_eq!(details(Some("Fix it"), None).message(), "Fix it");
+        assert_eq!(details(Some("Fix it"), Some("  \n")).message(), "Fix it");
+        assert_eq!(details(None, Some("Body")).message(), "Body");
+        assert_eq!(details(None, None).message(), "");
     }
 }
 
@@ -413,7 +494,7 @@ mod test {
                         // because we won't show it to the user.
                         $(
                             let blame_result =
-                                FileBlame::try_new(file.clone())
+                                FileBlame::try_new(file.clone(), true)
                                     .unwrap()
                                     .blame_for_line(line_number, added_lines, removed_lines)
                                     .commit_title;
@@ -554,9 +635,42 @@ mod test {
         };
     }
 
+    /// A link to a tracked file is blamed as the file it points at, like the diff gutter
+    /// does, not as the link (whose content in git is the target's name).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_blamed_as_its_target() {
+        let repo = empty_git_repo();
+        std::fs::write(repo.path().join("real.txt"), "one\ntwo\n").unwrap();
+        create_commit_with_message(repo.path(), true, "add real");
+        std::os::unix::fs::symlink("real.txt", repo.path().join("link.txt")).unwrap();
+        create_commit_with_message(repo.path(), true, "add link");
+
+        let blame = FileBlame::try_new(repo.path().join("link.txt"), true).unwrap();
+        assert_eq!(
+            blame.blame_for_line(1, 0, 0).commit_title.as_deref(),
+            Some("add real\n")
+        );
+        // the second time the line comes from the cache
+        assert_eq!(
+            blame.blame_for_line(1, 0, 0).commit_title.as_deref(),
+            Some("add real\n")
+        );
+    }
+
+    /// No commit yet (an unborn `HEAD`): an error, not a panic.
+    #[test]
+    fn a_repository_without_commits_has_no_blame() {
+        let repo = empty_git_repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        assert!(FileBlame::try_new(repo.path().join("a.txt"), true).is_err());
+        assert!(FileBlame::try_new(repo.path().join("missing.txt"), true).is_err());
+    }
+
     fn bob() -> LineBlame {
         LineBlame {
             commit_hash: Some("f14ab1cf".to_owned()),
+            full_commit_hash: None,
             author_name: Some("Bob TheBuilder".to_owned()),
             author_email: Some("bob@bob.com".to_owned()),
             commit_date: Some("2028-01-10".to_owned()),
@@ -603,6 +717,7 @@ mod test {
         assert_eq!(
             LineBlame {
                 commit_hash: None,
+                full_commit_hash: None,
                 ..bob()
             }
             .parse_format(format),

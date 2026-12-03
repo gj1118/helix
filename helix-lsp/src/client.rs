@@ -72,6 +72,51 @@ pub struct Client {
     req_timeout: u64,
 }
 
+/// Sends `$/cancelRequest` for a request when dropped before its response arrived.
+struct CancelOnDrop {
+    server_tx: UnboundedSender<Payload>,
+    id: jsonrpc::Id,
+    method: &'static str,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.method = "";
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        use lsp::request::Request as _;
+        // Nothing to cancel once answered; the handshake and shutdown must run to completion.
+        if self.method.is_empty()
+            || self.method == lsp::request::Initialize::METHOD
+            || self.method == lsp::request::Shutdown::METHOD
+        {
+            return;
+        }
+        let jsonrpc::Id::Num(id) = self.id else {
+            return;
+        };
+        let Ok(id) = i32::try_from(id) else { return };
+        let params = lsp::CancelParams {
+            id: lsp::NumberOrString::Number(id),
+        };
+        let Ok(params) = serde_json::to_value(params) else {
+            return;
+        };
+        // Errors only mean the server is gone already.
+        let _ = self
+            .server_tx
+            .send(Payload::Notification(jsonrpc::Notification {
+                jsonrpc: Some(jsonrpc::Version::V2),
+                method: <lsp::notification::Cancel as lsp::notification::Notification>::METHOD
+                    .to_string(),
+                params: Client::value_into_params(params),
+            }));
+    }
+}
+
 impl Client {
     pub fn try_add_doc(
         self: &Arc<Self>,
@@ -371,6 +416,7 @@ impl Client {
                 )
             ),
             LanguageServerFeature::DocumentLinks => capabilities.document_link_provider.is_some(),
+            LanguageServerFeature::CodeLens => capabilities.code_lens_provider.is_some(),
             LanguageServerFeature::WorkspaceCommand => {
                 capabilities.execute_command_provider.is_some()
             }
@@ -406,6 +452,14 @@ impl Client {
                     CallHierarchyServerCapability::Simple(true)
                         | CallHierarchyServerCapability::Options(_)
                 )
+            ),
+            LanguageServerFeature::InlineCompletion => matches!(
+                capabilities.inline_completion_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            LanguageServerFeature::FoldingRanges => !matches!(
+                capabilities.folding_range_provider,
+                None | Some(lsp::FoldingRangeProviderCapability::Simple(false))
             ),
         }
     }
@@ -489,15 +543,83 @@ impl Client {
                 Ok(rx)
             });
 
+        // Tells the server to stop working on a request nobody waits for anymore: the
+        // future was dropped (a newer request replaced it) or the request timed out.
+        let mut cancel = rx.is_ok().then(|| CancelOnDrop {
+            server_tx: self.server_tx.clone(),
+            id: id.clone(),
+            method: R::METHOD,
+        });
+
         async move {
             use std::time::Duration;
             use tokio::time::timeout;
             // TODO: delay other calls until initialize success
-            timeout(Duration::from_secs(timeout_secs), rx?.recv())
+            let response = timeout(Duration::from_secs(timeout_secs), rx?.recv())
                 .await
-                .map_err(|_| Error::Timeout(id))? // return Timeout
+                .map_err(|_| Error::Timeout(id))?; // return Timeout
+                                                   // The server answered (or the stream closed): nothing left to cancel.
+            if let Some(mut cancel) = cancel.take() {
+                cancel.disarm();
+            }
+            response
                 .ok_or(Error::StreamClosed)?
                 .and_then(|value| serde_json::from_value(value).map_err(Into::into))
+        }
+    }
+
+    /// Sends the request `method` with `params` as they are (a plugin's): the server's result,
+    /// as JSON. Times out like the other requests.
+    pub fn call_raw(&self, method: String, params: Value) -> impl Future<Output = Result<Value>> {
+        let server_tx = self.server_tx.clone();
+        let id = self.next_request_id();
+        let timeout_secs = self.req_timeout;
+        let request = jsonrpc::MethodCall {
+            jsonrpc: Some(jsonrpc::Version::V2),
+            id: id.clone(),
+            method,
+            params: Self::value_into_params(params),
+        };
+        let (tx, rx) = channel::<Result<Value>>(1);
+        // Sent right away, so requests keep their order.
+        let sent = server_tx
+            .send(Payload::Request {
+                chan: tx,
+                value: request,
+            })
+            .map_err(|e| Error::Other(e.into()));
+        let mut cancel = sent.is_ok().then(|| CancelOnDrop {
+            server_tx: self.server_tx.clone(),
+            id: id.clone(),
+            method: "$/plugin",
+        });
+        let mut rx = rx;
+        async move {
+            use std::time::Duration;
+            use tokio::time::timeout;
+            sent?;
+            let response = timeout(Duration::from_secs(timeout_secs), rx.recv())
+                .await
+                .map_err(|_| Error::Timeout(id))?;
+            if let Some(mut cancel) = cancel.take() {
+                cancel.disarm();
+            }
+            response.ok_or(Error::StreamClosed)?
+        }
+    }
+
+    /// Sends the notification `method` with `params` as they are (a plugin's).
+    pub fn notify_raw(&self, method: String, params: Value) {
+        let notification = jsonrpc::Notification {
+            jsonrpc: Some(jsonrpc::Version::V2),
+            method,
+            params: Self::value_into_params(params),
+        };
+        if let Err(err) = self.server_tx.send(Payload::Notification(notification)) {
+            log::error!(
+                "Failed to send a plugin's notification to server '{}': {err}",
+                self.name
+            );
         }
     }
 
@@ -574,6 +696,11 @@ impl Client {
             log::info!("Using custom LSP config: {}", config);
         }
 
+        let goto = Some(lsp::GotoCapability {
+            dynamic_registration: Some(false),
+            link_support: Some(true),
+        });
+
         #[allow(deprecated)]
         let params = lsp::InitializeParams {
             process_id: Some(std::process::id()),
@@ -603,6 +730,9 @@ impl Client {
                     }),
                     inlay_hint: Some(lsp::InlayHintWorkspaceClientCapabilities {
                         refresh_support: Some(false),
+                    }),
+                    code_lens: Some(lsp::CodeLensWorkspaceClientCapabilities {
+                        refresh_support: Some(true),
                     }),
                     workspace_edit: Some(lsp::WorkspaceEditClientCapabilities {
                         document_changes: Some(true),
@@ -634,6 +764,9 @@ impl Client {
                     ..Default::default()
                 }),
                 text_document: Some(lsp::TextDocumentClientCapabilities {
+                    inline_completion: Some(lsp::InlineCompletionClientCapabilities {
+                        dynamic_registration: Some(false),
+                    }),
                     completion: Some(lsp::CompletionClientCapabilities {
                         completion_item: Some(lsp::CompletionItemCapability {
                             snippet_support: Some(enable_snippets),
@@ -652,10 +785,21 @@ impl Client {
                             ..Default::default()
                         }),
                         completion_item_kind: Some(lsp::CompletionItemKindCapability {
-                            ..Default::default()
+                            value_set: Some(lsp::CompletionItemKind::all()),
                         }),
-                        context_support: None, // additional context information Some(true)
+                        context_support: Some(true),
                         ..Default::default()
+                    }),
+                    synchronization: Some(lsp::TextDocumentSyncClientCapabilities {
+                        did_save: Some(true),
+                        ..Default::default()
+                    }),
+                    declaration: goto,
+                    definition: goto,
+                    type_definition: goto,
+                    implementation: goto,
+                    color_provider: Some(lsp::DocumentColorClientCapabilities {
+                        dynamic_registration: Some(false),
                     }),
                     hover: Some(lsp::HoverClientCapabilities {
                         // if not specified, rust-analyzer returns plaintext marked as markdown but
@@ -727,9 +871,18 @@ impl Client {
                         dynamic_registration: Some(false),
                         resolve_support: None,
                     }),
+                    code_lens: Some(lsp::CodeLensClientCapabilities {
+                        dynamic_registration: Some(false),
+                    }),
                     document_link: Some(lsp::DocumentLinkClientCapabilities {
                         dynamic_registration: Some(false),
                         tooltip_support: Some(false),
+                    }),
+                    folding_range: Some(lsp::FoldingRangeClientCapabilities {
+                        dynamic_registration: Some(false),
+                        // folds are whole lines
+                        line_folding_only: Some(true),
+                        ..Default::default()
                     }),
                     call_hierarchy: Some(lsp::DynamicRegistrationClientCapabilities {
                         dynamic_registration: Some(false),
@@ -1188,6 +1341,32 @@ impl Client {
         Some(self.call::<lsp::request::Completion>(params))
     }
 
+    /// `textDocument/inlineCompletion` (LSP 3.18): ghost-text suggestions at the cursor.
+    pub fn inline_completion(
+        &self,
+        text_document: lsp::TextDocumentIdentifier,
+        position: lsp::Position,
+        trigger_kind: lsp::InlineCompletionTriggerKind,
+    ) -> Option<impl Future<Output = Result<Option<lsp::InlineCompletionResponse>>>> {
+        if !self.supports_feature(LanguageServerFeature::InlineCompletion) {
+            return None;
+        }
+
+        let params = lsp::InlineCompletionParams {
+            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+            text_document_position: lsp::TextDocumentPositionParams {
+                text_document,
+                position,
+            },
+            context: lsp::InlineCompletionContext {
+                trigger_kind,
+                selected_completion_info: None,
+            },
+        };
+
+        Some(self.call::<lsp::request::InlineCompletionRequest>(params))
+    }
+
     pub fn resolve_completion_item(
         &self,
         completion_item: &lsp::CompletionItem,
@@ -1299,6 +1478,21 @@ impl Client {
         Some(self.call::<lsp::request::DocumentLinkRequest>(params))
     }
 
+    pub fn text_document_folding_range(
+        &self,
+        text_document: lsp::TextDocumentIdentifier,
+    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::FoldingRange>>>>> {
+        if !self.supports_feature(LanguageServerFeature::FoldingRanges) {
+            return None;
+        }
+        let params = lsp::FoldingRangeParams {
+            text_document,
+            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+            partial_result_params: lsp::PartialResultParams::default(),
+        };
+        Some(self.call::<lsp::request::FoldingRangeRequest>(params))
+    }
+
     pub fn resolve_document_link(
         &self,
         params: lsp::DocumentLink,
@@ -1308,6 +1502,45 @@ impl Client {
         }
 
         Some(self.call::<lsp::request::DocumentLinkResolve>(params))
+    }
+
+    pub fn text_document_code_lens(
+        &self,
+        text_document: lsp::TextDocumentIdentifier,
+    ) -> Option<impl Future<Output = Result<Option<Vec<lsp::CodeLens>>>>> {
+        if !self.supports_feature(LanguageServerFeature::CodeLens) {
+            return None;
+        }
+
+        let params = lsp::CodeLensParams {
+            text_document,
+            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+            partial_result_params: lsp::PartialResultParams::default(),
+        };
+
+        Some(self.call::<lsp::request::CodeLensRequest>(params))
+    }
+
+    /// Whether the server fills in the `command` of a lens on `codeLens/resolve`.
+    pub fn code_lens_resolve_provider(&self) -> bool {
+        self.capabilities
+            .get()
+            .and_then(|capabilities| capabilities.code_lens_provider.as_ref())
+            .and_then(|provider| provider.resolve_provider)
+            == Some(true)
+    }
+
+    pub fn resolve_code_lens(
+        &self,
+        lens: lsp::CodeLens,
+    ) -> Option<impl Future<Output = Result<lsp::CodeLens>>> {
+        if !self.supports_feature(LanguageServerFeature::CodeLens)
+            || !self.code_lens_resolve_provider()
+        {
+            return None;
+        }
+
+        Some(self.call::<lsp::request::CodeLensResolve>(lens))
     }
 
     pub fn text_document_hover(

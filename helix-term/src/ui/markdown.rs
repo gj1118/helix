@@ -5,12 +5,12 @@ use tui::{
     text::{Span, Spans, Text},
 };
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use helix_core::{
-    syntax::{self, HighlightEvent, OverlayHighlights},
+    syntax::{self, Highlight, HighlightEvent, OverlayHighlights},
     RopeSlice, Syntax,
 };
 use helix_view::{
@@ -141,10 +141,92 @@ pub struct Markdown {
     pub contents: String,
 
     config_loader: Arc<ArcSwap<syntax::Loader>>,
+
+    /// The last parse without a theme (for sizes) and with one (to render). A popup asks
+    /// for both on every frame, and parsing highlights the code blocks with tree-sitter:
+    /// for a large document that is far too slow to do again and again.
+    cache: RefCell<[Option<Parsed>; 2]>,
 }
 
-// TODO: pre-render and self reference via Pin
-// better yet, just use Tendril + subtendril for references
+/// A parse of a [`Markdown`], valid while what it was made from stays the same.
+struct Parsed {
+    contents: String,
+    theme: Option<ThemeKey>,
+    /// The syntax loader that highlighted the code blocks (by address).
+    loader: usize,
+    text: Arc<Text<'static>>,
+}
+
+/// What a parse takes from the theme: its name, the styles of the markdown elements and the
+/// syntax highlight scopes and styles of the code blocks. A theme reloaded under the same
+/// name with other styles (markdown or syntax) is parsed again.
+#[derive(PartialEq)]
+struct ThemeKey {
+    name: String,
+    styles: Vec<Style>,
+    scopes: Vec<String>,
+    highlights: Vec<Style>,
+}
+
+impl ThemeKey {
+    const STYLE_KEYS: [&'static str; 5] = [
+        Markdown::TEXT_STYLE,
+        Markdown::BLOCK_STYLE,
+        Markdown::RULE_STYLE,
+        Markdown::UNNUMBERED_LIST_STYLE,
+        Markdown::NUMBERED_LIST_STYLE,
+    ];
+
+    fn style_keys() -> impl Iterator<Item = &'static str> {
+        Self::STYLE_KEYS
+            .into_iter()
+            .chain(Markdown::HEADING_STYLES.iter().copied())
+    }
+
+    fn highlights(theme: &Theme) -> impl Iterator<Item = Style> + '_ {
+        (0..theme.scopes().len()).map(|idx| theme.highlight(Highlight::new(idx as u32)))
+    }
+
+    fn new(theme: &Theme) -> Self {
+        Self {
+            name: theme.name().to_owned(),
+            styles: Self::style_keys().map(|key| theme.get(key)).collect(),
+            scopes: theme.scopes().to_vec(),
+            highlights: Self::highlights(theme).collect(),
+        }
+    }
+
+    /// Whether a parse with `theme` would be styled the same (checked for every frame, so
+    /// without allocating).
+    fn matches(&self, theme: &Theme) -> bool {
+        self.name == theme.name()
+            && self
+                .styles
+                .iter()
+                .copied()
+                .eq(Self::style_keys().map(|key| theme.get(key)))
+            && self.scopes == theme.scopes()
+            && self.highlights.iter().copied().eq(Self::highlights(theme))
+    }
+}
+
+/// `text` with every span owning its content.
+fn into_owned(text: Text<'_>) -> Text<'static> {
+    let lines = text
+        .lines
+        .into_iter()
+        .map(|spans| {
+            Spans(
+                spans
+                    .0
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), span.style))
+                    .collect(),
+            )
+        })
+        .collect();
+    Text { lines }
+}
 
 impl Markdown {
     const TEXT_STYLE: &'static str = "ui.text";
@@ -166,10 +248,41 @@ impl Markdown {
         Self {
             contents,
             config_loader,
+            cache: RefCell::new([None, None]),
         }
     }
 
-    pub fn parse(&self, theme: Option<&Theme>) -> tui::text::Text<'_> {
+    /// The styled text of the document, with the styles of `theme` (without a theme, for
+    /// its size). The result is kept until the contents, the theme or the syntax loader
+    /// change.
+    pub fn parse(&self, theme: Option<&Theme>) -> Arc<Text<'static>> {
+        let slot = usize::from(theme.is_some());
+        // Without a theme code blocks aren't highlighted: the loader doesn't matter.
+        let loader = match theme {
+            Some(_) => Arc::as_ptr(&*self.config_loader.load()) as usize,
+            None => 0,
+        };
+        if let Some(parsed) = &self.cache.borrow()[slot] {
+            let same_theme = match (&parsed.theme, theme) {
+                (Some(key), Some(theme)) => key.matches(theme),
+                (None, None) => true,
+                _ => false,
+            };
+            if parsed.loader == loader && same_theme && parsed.contents == self.contents {
+                return Arc::clone(&parsed.text);
+            }
+        }
+        let text = Arc::new(into_owned(self.parse_uncached(theme)));
+        self.cache.borrow_mut()[slot] = Some(Parsed {
+            contents: self.contents.clone(),
+            theme: theme.map(ThemeKey::new),
+            loader,
+            text: Arc::clone(&text),
+        });
+        text
+    }
+
+    fn parse_uncached(&self, theme: Option<&Theme>) -> tui::text::Text<'_> {
         fn push_line<'a>(spans: &mut Vec<Span<'a>>, lines: &mut Vec<Spans<'a>>) {
             let spans = std::mem::take(spans);
             if !spans.is_empty() {
@@ -387,6 +500,57 @@ impl Component for Markdown {
         let max_text_width = (viewport.0.saturating_sub(padding)).min(120);
         let (width, height) = crate::ui::text::required_size(&contents, max_text_width);
 
-        Some((width + padding, height + padding))
+        Some((width + padding, height.saturating_add(padding)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn markdown(contents: &str) -> Markdown {
+        let loader = helix_core::config::default_lang_loader();
+        Markdown::new(contents.to_owned(), Arc::new(ArcSwap::from_pointee(loader)))
+    }
+
+    #[test]
+    fn parses_are_kept_until_something_changes() {
+        let mut md = markdown("# Title\n\nsome `code` here\n\n```rust\nfn main() {}\n```");
+        let theme = Theme::default();
+
+        let plain = md.parse(None);
+        let themed = md.parse(Some(&theme));
+        // the same parse again, for each frame
+        assert!(Arc::ptr_eq(&plain, &md.parse(None)));
+        assert!(Arc::ptr_eq(&themed, &md.parse(Some(&theme))));
+        assert_eq!(*plain, md.parse_uncached(None));
+
+        // a new syntax loader highlights the code blocks again; sizes don't depend on it
+        md.config_loader
+            .store(Arc::new(helix_core::config::default_lang_loader()));
+        assert!(!Arc::ptr_eq(&themed, &md.parse(Some(&theme))));
+        assert!(Arc::ptr_eq(&plain, &md.parse(None)));
+
+        // a theme reloaded under the same name with other syntax colours highlights the code
+        // blocks again
+        let red: Theme = toml::from_str("keyword = \"red\"").unwrap();
+        let blue: Theme = toml::from_str("keyword = \"blue\"").unwrap();
+        assert_eq!(red.name(), blue.name());
+        assert_eq!(red.scopes(), blue.scopes());
+        // (as the editor does when it sets a theme)
+        md.config_loader.load().set_scopes(red.scopes().to_vec());
+        let red_text = md.parse(Some(&red));
+        assert!(Arc::ptr_eq(&red_text, &md.parse(Some(&red))));
+        let blue_text = md.parse(Some(&blue));
+        assert!(!Arc::ptr_eq(&red_text, &blue_text));
+        assert_ne!(*red_text, *blue_text);
+        assert_eq!(*blue_text, md.parse_uncached(Some(&blue)));
+        assert!(Arc::ptr_eq(&blue_text, &md.parse(Some(&blue))));
+
+        // new contents are parsed again
+        md.contents.push_str("\n\nmore");
+        let changed = md.parse(None);
+        assert!(!Arc::ptr_eq(&plain, &changed));
+        assert_eq!(*changed, md.parse_uncached(None));
     }
 }

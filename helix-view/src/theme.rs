@@ -423,6 +423,26 @@ impl Theme {
         &self.name
     }
 
+    /// Sets the style of `scope` (a plugin's override), for the UI and for syntax highlighting.
+    /// Returns whether the scope is new to the theme: the syntax loader then needs the scopes
+    /// again ([`Theme::scopes`]).
+    pub fn set_style(&mut self, scope: &str, style: Style) -> bool {
+        self.styles.insert(scope.to_string(), style);
+        match self.scope_index.get(scope) {
+            Some(highlight) => {
+                self.highlights[highlight.idx()] = style;
+                false
+            }
+            None => {
+                let highlight = Highlight::new(self.highlights.len() as u32);
+                self.scopes.push(scope.to_string());
+                self.highlights.push(style);
+                self.scope_index.insert(scope.to_string(), highlight);
+                true
+            }
+        }
+    }
+
     pub fn get(&self, scope: &str) -> Style {
         self.try_get(scope).unwrap_or_default()
     }
@@ -505,6 +525,33 @@ impl Theme {
         };
         (theme, load_errors)
     }
+}
+
+/// The palette of the standard color names, made once: [`parse_style`] and [`parse_color`]
+/// run for every style a plugin sets (a cell of an overlay, a sign...).
+fn standard_palette() -> &'static ThemePalette {
+    static PALETTE: std::sync::LazyLock<ThemePalette> =
+        std::sync::LazyLock::new(ThemePalette::default);
+    &PALETTE
+}
+
+/// A style written like in a theme (`{ fg = "red", bg = "#123456", modifiers = ["bold"],
+/// underline = { style = "curl", color = "red" } }`), with the standard color names.
+pub fn parse_style(value: Value) -> Result<Style, String> {
+    let mut style = Style::default();
+    standard_palette().parse_style(&mut style, value)?;
+    Ok(style)
+}
+
+/// A color written like in a theme: `"#rrggbb"`, a standard name (`"light-blue"`) or a
+/// terminal palette index (`"8"`).
+pub fn parse_color(value: &str) -> Result<Color, String> {
+    let palette = standard_palette();
+    palette
+        .palette
+        .get(value)
+        .copied()
+        .map_or_else(|| ThemePalette::string_to_rgb(value), Ok)
 }
 
 struct ThemePalette {

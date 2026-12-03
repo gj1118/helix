@@ -413,9 +413,22 @@ async fn fold_comment() -> anyhow::Result<()> {
                     g7|
                     zf",
                 ),
+                // a comment of one line folds nothing: the block the cursor is in (the
+                // body of `mod format_is_needed`) is folded instead, like Vim's `zc`
                 Some(&|app| {
-                    let expected = ((Position::new(15, 7), Position::new(15, 7)), 0);
+                    let expected = ((Position::new(15, 7), Position::new(15, 7)), 1);
                     assert_eq!(result(app), expected);
+                    let (view, doc) = current_ref!(&app.editor);
+                    let container = doc.fold_container(view.id).unwrap();
+                    let objects: Vec<String> = container
+                        .start_points()
+                        .iter()
+                        .map(|start| start.object.to_string())
+                        .collect();
+                    assert!(
+                        objects.iter().any(|object| object == "block"),
+                        "{objects:?}"
+                    );
                 }),
             ),
             (
@@ -961,6 +974,8 @@ async fn unfold_function() -> anyhow::Result<()> {
                     prev_folds_number.set(container.len());
                 }),
             ),
+            // anywhere on a line, the fold hanging from it opens: the comment that starts
+            // after the `}` and goes on below
             (
                 Some(
                     "g71g\
@@ -968,15 +983,18 @@ async fn unfold_function() -> anyhow::Result<()> {
                     zF",
                 ),
                 Some(&|app| {
-                    let (additional_folds_number, unexpected_fold_headers) = result(app, &[]);
+                    let (additional_folds_number, unexpected_fold_headers) =
+                        result(app, &[(71, 7)]);
 
                     assert!(
                         unexpected_fold_headers.is_empty(),
                         "{unexpected_fold_headers:#?}"
                     );
-                    assert_eq!(additional_folds_number, 0);
+                    assert_eq!(additional_folds_number, -1);
                 }),
             ),
+            // no fold hangs from the line now: the one the cursor is in (the `}` ends the
+            // function)
             (
                 Some(
                     "g71g\
@@ -1663,8 +1681,14 @@ async fn toggle_fold() -> anyhow::Result<()> {
                 Some("z<A-f>"),
                 Some(&|app| assert_eq!(folds_number(app), 0)),
             ),
+            // the doc comment: no text object for `z Alt-f`, which then folds like `z f`
+            // (the comment), and opens it again
             (
                 Some("g7gz<A-f>"),
+                Some(&|app| assert_eq!(folds_number(app), 1)),
+            ),
+            (
+                Some("z<A-f>"),
                 Some(&|app| assert_eq!(folds_number(app), 0)),
             ),
             (
@@ -1719,4 +1743,189 @@ async fn toggle_fold() -> anyhow::Result<()> {
         false,
     )
     .await
+}
+
+/// Functions with attributes are captured as a group (`(attribute_item)* @function.around .
+/// (function_item) @function.around`): each one folds its own body. Looking the body up by
+/// the group's range found the enclosing node, folded the first body in it for every
+/// attributed function and panicked on the duplicates.
+#[tokio::test(flavor = "multi_thread")]
+async fn fold_functions_with_attributes() -> anyhow::Result<()> {
+    let file = tempfile::NamedTempFile::with_suffix(".rs")?;
+    std::fs::write(
+        file.path(),
+        "\
+mod tests {
+    #[test]
+    fn a() {
+        let a = 1;
+    }
+
+    #[test]
+    #[ignore]
+    fn b() {
+        let b = 2;
+    }
+}
+",
+    )?;
+
+    let app = &mut AppBuilder::new()
+        .with_file(file.path(), None)
+        .with_lang_loader(helpers::test_syntax_loader(None))
+        .build()?;
+
+    test_key_sequence(
+        app,
+        Some(":fold --document function<ret>"),
+        Some(&|app| {
+            assert!(!app.editor.is_err(), "{:?}", app.editor.get_status());
+            // the bodies are folded, down to their closing braces
+            let expected = "\
+mod tests {
+    #[test]
+    fn a() {
+
+    #[test]
+    #[ignore]
+    fn b() {
+}
+";
+            assert_eq!(fold_text(app), Rope::from(expected));
+        }),
+        false,
+    )
+    .await
+}
+
+/// The folds of the focused window: (header line, last hidden line, kind).
+fn folds(app: &Application) -> Vec<(usize, usize, String)> {
+    let (view, doc) = current_ref!(&app.editor);
+    let text = doc.text().slice(..);
+    let Some(container) = doc.fold_container(view.id) else {
+        return Vec::new();
+    };
+    container
+        .start_points()
+        .iter()
+        .map(|start| {
+            let fold = start.fold(container);
+            (
+                text.char_to_line(fold.header()),
+                text.char_to_line(fold.end.target),
+                fold.object().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A buffer without tree-sitter text objects (plain text) folds by indentation: `z f` the
+/// block the cursor is in, `z M` every block, `z R` and `z F` unfold, `z i` folds by
+/// indentation whatever the language.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_text_objects_folds_follow_the_indentation() -> anyhow::Result<()> {
+    let file = helpers::temp_file_with_contents("a:\n  b\n  c:\n    d\ne\n")?;
+    let app = &mut helpers::AppBuilder::new()
+        .with_file(file.path(), None)
+        .build()?;
+    let block = |header: usize, last: usize| (header, last, "block".to_string());
+    test_key_sequences(
+        app,
+        vec![
+            (
+                Some("4ggzf"),
+                Some(&|app| assert_eq!(folds(app), vec![block(2, 3)])),
+            ),
+            (Some("zF"), Some(&|app| assert!(folds(app).is_empty()))),
+            (
+                Some("zM"),
+                Some(&|app| assert_eq!(folds(app), vec![block(0, 3), block(2, 3)])),
+            ),
+            (Some("zR"), Some(&|app| assert!(folds(app).is_empty()))),
+            (
+                Some("ggzi"),
+                Some(&|app| assert_eq!(folds(app), vec![block(0, 3)])),
+            ),
+            (
+                Some(":unfold -s<ret>:fold --indent --document<ret>"),
+                Some(&|app| assert_eq!(folds(app).len(), 2_usize)),
+            ),
+            (
+                Some(":unfold -s -d -r<ret>"),
+                Some(&|app| assert!(folds(app).is_empty())),
+            ),
+            // a line with nothing indented under it
+            (
+                Some("5ggzi"),
+                Some(&|app| {
+                    assert!(folds(app).is_empty());
+                    let status = app.editor.get_status().map(|(s, _)| s.to_string());
+                    assert_eq!(
+                        status.as_deref(),
+                        Some("'fold': Nothing to fold: no lines are indented under this one.")
+                    );
+                }),
+            ),
+        ],
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+/// In a language with text objects, `z f` still folds them, and `z R` unfolds them too.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_objects_come_first_and_unfold_all_takes_them_too() -> anyhow::Result<()> {
+    let app = &mut helpers::AppBuilder::new()
+        .with_file(RUST_CODE, None)
+        .build()?;
+    test_key_sequences(
+        app,
+        vec![
+            (
+                Some("zM"),
+                Some(&|app| {
+                    let kinds: Vec<String> = folds(app).into_iter().map(|f| f.2).collect();
+                    assert!(!kinds.is_empty());
+                    assert!(
+                        kinds.iter().all(|kind| kind != "block"),
+                        "text objects, not indentation: {kinds:?}"
+                    );
+                }),
+            ),
+            (Some("zR"), Some(&|app| assert!(folds(app).is_empty()))),
+        ],
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A `fold-textobjects` value that does not parse (a stray flag, an unclosed quote) is
+/// reported when a file opens, instead of crashing the editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn default_folding_with_a_bad_setting() -> anyhow::Result<()> {
+    for (setting, error) in [
+        ("--nope", "fold-textobjects: unknown flag '--nope'"),
+        ("\"class", "fold-textobjects: unterminated token class"),
+    ] {
+        let mut config = helpers::test_config();
+        config.editor.fold_textobjects = vec![setting.into()];
+        // (in the status line, not a notification popup)
+        config.editor.notifications.enable = false;
+        // (opened with the file at startup: the status is replaced by "Loaded 1 file.")
+        let mut app = AppBuilder::new()
+            .with_file(RUST_CODE, None)
+            .with_lang_loader(helpers::test_syntax_loader(None))
+            .with_config(config)
+            .build()?;
+        helix_term::ui::default_folding(&mut app.editor);
+        let (view, doc) = current_ref!(&app.editor);
+        let folds: usize = doc.fold_container(view.id).map_or(0, |c| c.len());
+        assert_eq!(folds, 0_usize);
+        let status = app.editor.get_status().map(|(s, _)| s.to_string());
+        assert_eq!(status.as_deref(), Some(error));
+        quit(app).await?;
+    }
+    Ok(())
 }

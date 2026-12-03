@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use helix_core::syntax::{self, OverlayHighlights};
-use helix_view::graphics::{Margin, Rect, Style};
+use helix_view::graphics::{Margin, Rect};
 use helix_view::input::Event;
 use tui::buffer::Buffer;
 use tui::layout::Alignment;
@@ -29,6 +29,9 @@ pub struct SignatureHelp {
     active_signature: usize,
     lsp_signature: Option<usize>,
     signatures: Vec<Signature>,
+    /// The docs of each signature, built once: a `Markdown` keeps its parsed text, so
+    /// sizing and drawing the popup every frame does not parse and highlight them again.
+    docs: Vec<Option<Markdown>>,
 }
 
 impl SignatureHelp {
@@ -41,13 +44,33 @@ impl SignatureHelp {
         lsp_signature: Option<usize>,
         signatures: Vec<Signature>,
     ) -> Self {
+        let docs = signatures
+            .iter()
+            .map(|signature| {
+                signature
+                    .signature_doc
+                    .as_ref()
+                    .map(|doc| Markdown::new(doc.clone(), Arc::clone(&config_loader)))
+            })
+            .collect();
         Self {
             language,
             config_loader,
             active_signature,
             lsp_signature,
             signatures,
+            docs,
         }
+    }
+
+    /// The docs of the signature shown (the active one, or the first).
+    fn shown_doc(&self) -> Option<&Markdown> {
+        let index = if self.active_signature < self.signatures.len() {
+            self.active_signature
+        } else {
+            0
+        };
+        self.docs.get(index).and_then(Option::as_ref)
     }
 
     pub fn active_signature(&self) -> usize {
@@ -94,7 +117,8 @@ impl Component for SignatureHelp {
     }
 
     fn render(&mut self, area: Rect, surface: &mut Buffer, cx: &mut Context) {
-        let margin = Margin::all(1);
+        // The popup has a border: one cell of padding at the sides, none above and below.
+        let margin = Margin::horizontal(1);
         let area = area.inner(margin);
 
         let signature = self
@@ -143,22 +167,20 @@ impl Component for SignatureHelp {
             return;
         }
 
-        let sep_style = Style::default();
-        let borders = BorderType::line_symbols(BorderType::Plain);
+        let sep_style = crate::ui::border_style(&cx.editor.theme);
+        let borders = BorderType::line_symbols(crate::ui::separator_type(&cx.editor.config()));
         for x in sig_text_area.left()..sig_text_area.right() {
             if let Some(cell) = surface.get_mut(x, sig_text_area.bottom()) {
                 cell.set_symbol(borders.horizontal).set_style(sep_style);
             }
         }
 
-        let sig_doc = match &signature.signature_doc {
-            None => return,
-            Some(doc) => Markdown::new(doc.clone(), Arc::clone(&self.config_loader)),
+        let Some(sig_doc) = self.shown_doc() else {
+            return;
         };
         let sig_doc = sig_doc.parse(Some(&cx.editor.theme));
-        let sig_doc_area = area
-            .clip_top(sig_text_area.height + 2)
-            .clip_bottom(u16::from(cx.editor.popup_border()));
+        // right below the separator
+        let sig_doc_area = area.clip_top(sig_text_area.height + 1);
         let sig_doc_para = Paragraph::new(&sig_doc)
             .wrap(Wrap { trim: false })
             .scroll((cx.scroll.unwrap_or_default() as u16, 0));
@@ -166,6 +188,7 @@ impl Component for SignatureHelp {
     }
 
     fn required_size(&mut self, viewport: (u16, u16)) -> Option<(u16, u16)> {
+        // the sides; see `render`
         const PADDING: u16 = 2;
         const SEPARATOR_HEIGHT: u16 = 1;
 
@@ -186,9 +209,8 @@ impl Component for SignatureHelp {
         let sig_text_para = Paragraph::new(&signature_text).wrap(Wrap { trim: false });
         let (sig_width, sig_height) = sig_text_para.required_size(max_text_width);
 
-        let (width, height) = match signature.signature_doc {
-            Some(ref doc) => {
-                let doc_md = Markdown::new(doc.clone(), Arc::clone(&self.config_loader));
+        let (width, height) = match self.shown_doc() {
+            Some(doc_md) => {
                 let doc_text = doc_md.parse(None);
                 let (doc_width, doc_height) =
                     crate::ui::text::required_size(&doc_text, max_text_width);
@@ -206,6 +228,6 @@ impl Component for SignatureHelp {
             0
         };
 
-        Some((width + PADDING + sig_index_width as u16, height + PADDING))
+        Some((width + PADDING + sig_index_width as u16, height))
     }
 }

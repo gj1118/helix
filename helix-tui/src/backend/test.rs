@@ -15,6 +15,26 @@ pub struct TestBackend {
     height: u16,
     cursor: bool,
     pos: (u16, u16),
+    /// What was written with `write_raw`: the cell and the bytes.
+    pub raw: Vec<(u16, u16, Vec<u8>)>,
+    /// What `cell_size` reports.
+    pub cell_size: Option<(u16, u16)>,
+    /// What `supports_kitty_graphics` reports.
+    pub kitty_graphics: bool,
+    /// The secondary cursors set with `set_multiple_cursors`, one entry per call.
+    pub multiple_cursors: Vec<Vec<(u16, u16)>>,
+    /// The window title, as a terminal with a title stack has it: the title before Helix
+    /// set one is `"terminal"`.
+    pub title: String,
+    /// The titles saved with `push_title`.
+    pub title_stack: Vec<String>,
+    /// The titles set with `set_title`, one entry per call.
+    pub titles_set: Vec<String>,
+    /// When set, what reaches the terminal, in order: `raw x,y` for `write_raw`, `x,y symbol`
+    /// for each cell drawn.
+    pub events: Option<Vec<String>>,
+    /// The frames drawn (flushed).
+    pub frames: usize,
 }
 
 /// Returns a string representation of the given buffer for debugging purpose.
@@ -54,6 +74,15 @@ impl TestBackend {
             buffer: Buffer::empty(Rect::new(0, 0, width, height)),
             cursor: false,
             pos: (0, 0),
+            raw: Vec::new(),
+            cell_size: None,
+            kitty_graphics: false,
+            multiple_cursors: Vec::new(),
+            title: "terminal".to_string(),
+            title_stack: Vec::new(),
+            titles_set: Vec::new(),
+            events: None,
+            frames: 0,
         }
     }
 
@@ -107,6 +136,22 @@ impl TestBackend {
 }
 
 impl Backend for TestBackend {
+    fn write_raw(&mut self, x: u16, y: u16, bytes: &[u8]) -> Result<(), io::Error> {
+        self.raw.push((x, y, bytes.to_vec()));
+        if let Some(events) = &mut self.events {
+            events.push(format!("raw {x},{y}"));
+        }
+        Ok(())
+    }
+
+    fn cell_size(&self) -> Option<(u16, u16)> {
+        self.cell_size
+    }
+
+    fn supports_kitty_graphics(&self) -> bool {
+        self.kitty_graphics
+    }
+
     fn claim(&mut self) -> Result<(), io::Error> {
         Ok(())
     }
@@ -124,6 +169,9 @@ impl Backend for TestBackend {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         for (x, y, c) in content {
+            if let Some(events) = &mut self.events {
+                events.push(format!("{x},{y} {}", c.symbol));
+            }
             self.buffer[(x, y)] = c.clone();
         }
         Ok(())
@@ -141,6 +189,29 @@ impl Backend for TestBackend {
 
     fn set_cursor(&mut self, x: u16, y: u16) -> Result<(), io::Error> {
         self.pos = (x, y);
+        Ok(())
+    }
+
+    fn set_multiple_cursors(&mut self, cursors: &[(u16, u16)]) -> Result<(), io::Error> {
+        self.multiple_cursors.push(cursors.to_vec());
+        Ok(())
+    }
+
+    fn push_title(&mut self) -> io::Result<()> {
+        self.title_stack.push(self.title.clone());
+        Ok(())
+    }
+
+    fn set_title(&mut self, title: &str) -> io::Result<()> {
+        self.title = title.to_string();
+        self.titles_set.push(title.to_string());
+        Ok(())
+    }
+
+    fn pop_title(&mut self) -> io::Result<()> {
+        if let Some(title) = self.title_stack.pop() {
+            self.title = title;
+        }
         Ok(())
     }
 
@@ -162,6 +233,7 @@ impl Backend for TestBackend {
     }
 
     fn flush(&mut self) -> Result<(), io::Error> {
+        self.frames += 1;
         Ok(())
     }
 

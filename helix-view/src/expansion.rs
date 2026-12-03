@@ -129,6 +129,7 @@ pub fn expand<'a>(editor: &Editor, token: Token<'a>) -> Result<Cow<'a, str>> {
         TokenKind::Expand => expand_inner(editor, token.content),
         TokenKind::Expansion(ExpansionKind::Shell) => expand_shell(editor, token.content),
         TokenKind::Expansion(ExpansionKind::Register) => expand_register(editor, token.content),
+        TokenKind::Expansion(ExpansionKind::Arg) => expand_arg(editor, token.content),
         // Note: see the docs for this variant.
         TokenKind::ExpansionKind => unreachable!(
             "expansion name tokens cannot be emitted when command line validation is enabled"
@@ -136,33 +137,18 @@ pub fn expand<'a>(editor: &Editor, token: Token<'a>) -> Result<Cow<'a, str>> {
     }
 }
 
+/// How long a `%sh{...}` expansion may run. It runs on the editor's thread (the command it
+/// is part of needs its output), so a command that never ends would freeze the editor: it is
+/// stopped after this long instead, and the expansion fails.
+const SHELL_EXPANSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Expand a shell command.
 pub fn expand_shell<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, str>> {
-    use std::process::{Command, Stdio};
-
     // Recursively expand the expansion's content before executing the shell command.
     let content = expand_inner(editor, content)?;
 
     let config = editor.config();
-    let shell = &config.shell;
-    let mut process = Command::new(&shell[0]);
-    process
-        .args(&shell[1..])
-        .arg(content.as_ref())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // TODO: there is no protection here against a shell command taking a long time.
-    // Ideally you should be able to hit `<ret>` in command mode and then be able to
-    // cancel the invocation (for example with `<C-c>`) if it takes longer than you'd
-    // like.
-    let output = match process.spawn() {
-        Ok(process) => process.wait_with_output()?,
-        Err(err) => {
-            bail!("Failed to start shell: {err}");
-        }
-    };
+    let output = run_shell(&config.shell, content.as_ref(), SHELL_EXPANSION_TIMEOUT)?;
 
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
 
@@ -184,6 +170,81 @@ pub fn expand_shell<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a
     Ok(Cow::Owned(text))
 }
 
+/// Runs `cmd` with `shell` and returns its output, or fails once it has run for `timeout`
+/// (killing it). Its output is read on threads of their own, so a command writing more than
+/// a pipe holds never blocks.
+fn run_shell(
+    shell: &[String],
+    cmd: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Some((program, args)) = shell.split_first() else {
+        bail!("No shell set");
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| anyhow!("Failed to start shell: {err}"))?;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                let _ = tx.send(bytes);
+            });
+        }
+        rx
+    }
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "`{cmd}` was stopped after {} seconds",
+                timeout.as_secs_f32()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    // (a background process the command started may keep the pipes open: not waited for)
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
+}
+
+/// Expand a positional argument of the custom command being run.
+pub fn expand_arg<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, str>> {
+    let Some(args) = &editor.command_args else {
+        bail!("`%arg{{..}}` can only be used in custom commands");
+    };
+    let index: usize = content
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("Invalid argument index `{content}`: expected a number"))?;
+    // A missing argument expands to nothing.
+    Ok(Cow::Owned(args.get(index).cloned().unwrap_or_default()))
+}
+
 /// Expand a register's contents
 pub fn expand_register<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, str>> {
     let mut chars = content.chars();
@@ -203,6 +264,9 @@ pub fn expand_register<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow
 /// Expand a token's contents recursively.
 fn expand_inner<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, str>> {
     let mut escaped = String::new();
+    // Whether anything was expanded or unescaped. An expansion may be empty, so
+    // `escaped.is_empty()` alone cannot tell.
+    let mut changed = false;
     let mut start = 0;
 
     while let Some(offset) = content[start..].find('%') {
@@ -210,6 +274,7 @@ fn expand_inner<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, st
         if content.as_bytes().get(idx + '%'.len_utf8()).copied() == Some(b'%') {
             // Treat two percents in a row as an escaped percent.
             escaped.push_str(&content[start..=idx]);
+            changed = true;
             // Skip over both percents.
             start = idx + ('%'.len_utf8() * 2);
         } else {
@@ -225,16 +290,17 @@ fn expand_inner<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, st
             // expand it (this is the recursive part),
             let expanded = expand(editor, token)?;
             escaped.push_str(expanded.as_ref());
+            changed = true;
             // and move forward to the end of the expansion.
             start = idx + tokenizer.pos();
         }
     }
 
-    if escaped.is_empty() {
-        Ok(content)
-    } else {
+    if changed {
         escaped.push_str(&content[start..]);
         Ok(Cow::Owned(escaped))
+    } else {
+        Ok(content)
     }
 }
 
@@ -302,6 +368,85 @@ fn expand_variable(editor: &Editor, variable: Variable) -> Result<Cow<'static, s
         Variable::SelectionLineEnd => {
             let end_line = doc.selection(view.id).primary().line_range(text).1;
             Ok(Cow::Owned((end_line + 1).to_string()))
+        }
+    }
+}
+
+/// Whether `content` (as [`Token::expand`] would expand it) runs a shell command: a `%sh{...}`
+/// expansion. For text expanded often, the window title say, where running one would block the
+/// editor each time. An expansion that does not parse is not a shell command (expanding it
+/// fails).
+pub fn has_shell_expansion(content: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = content[start..].find('%') {
+        let idx = start + offset;
+        if content.as_bytes().get(idx + 1).copied() == Some(b'%') {
+            start = idx + 2;
+            continue;
+        }
+        let mut tokenizer = Tokenizer::new(&content[idx..], true);
+        match tokenizer.parse_percent_token() {
+            Some(Ok(token)) => {
+                if token.kind == TokenKind::Expansion(ExpansionKind::Shell) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        start = idx + tokenizer.pos().max(1);
+    }
+    false
+}
+
+#[cfg(test)]
+mod shell_expansion_tests {
+    use super::{has_shell_expansion, run_shell};
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_commands_are_stopped_at_the_timeout() {
+        use std::time::{Duration, Instant};
+        let shell = ["sh".to_string(), "-c".to_string()];
+        // a quick command: its output, whatever its size
+        let output = run_shell(
+            &shell,
+            "printf hi; head -c 200000 /dev/zero",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(&output.stdout[..2], b"hi");
+        assert_eq!(output.stdout.len(), 200_002_usize);
+        // one that never ends: stopped, not waited for
+        let start = Instant::now();
+        let err = run_shell(&shell, "sleep 30", Duration::from_millis(200)).unwrap_err();
+        let elapsed: Duration = start.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(err.to_string(), "`sleep 30` was stopped after 0.2 seconds");
+        // no shell
+        let err = run_shell(&[], "true", Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.to_string(), "No shell set");
+    }
+
+    #[test]
+    fn shell_expansions_are_found() {
+        let cases: [(&str, bool); 9] = [
+            ("hx %{buffer_name}:%{cursor_line}", false),
+            ("plain title", false),
+            ("%sh{git branch --show-current}", true),
+            ("hx %{buffer_name} %sh(date)", true),
+            // an escaped percent is no expansion
+            ("100%%sh{x}", false),
+            ("%reg{a} %u{2192}", false),
+            // after another expansion, with other delimiters
+            ("%{buffer_name}%sh[pwd]", true),
+            // does not parse: expanding it fails, it runs nothing
+            ("%sh{unclosed", false),
+            ("", false),
+        ];
+        for (content, expected) in cases {
+            let found: bool = has_shell_expansion(content);
+            assert_eq!(found, expected, "{content:?}");
         }
     }
 }
