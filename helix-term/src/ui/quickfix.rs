@@ -24,7 +24,7 @@ const MIN_VIEW_ROWS: u16 = 4;
 
 /// The rows the panel takes at the bottom of the views' `frame` (see `ui::editor::frame`):
 /// `[editor.quickfix] height`, or less on a short screen; none when hidden, or when not even
-/// [`MIN_HEIGHT`] rows are left for it.
+/// `MIN_HEIGHT` rows are left for it.
 pub fn height(editor: &Editor, frame: Rect) -> u16 {
     if !editor.quickfix_panel.visible {
         return 0;

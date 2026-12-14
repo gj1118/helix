@@ -22,10 +22,10 @@
 //! parser kept nearly all of its children as they were. Querying all of it again costs the size of
 //! the file, on a key.
 //!
-//! [`refine`] looks at such a node (the *shell*) and tells its children that are what they were
+//! `refine` looks at such a node (the *shell*) and tells its children that are what they were
 //! from the others: the subtrees the parser kept (see `Node::subtree_id`), and the ones it made
 //! anew just as they were, node for node (after an error, the parser reads the rest of the file
-//! again and makes the same nodes: [`same_structure`] compares them with the old ones, which costs
+//! again and makes the same nodes: `same_structure` compares them with the old ones, which costs
 //! a fraction of querying them). What can differ is then:
 //!
 //! - matches anchored at the shell or above it: found by querying one byte at the shell's start,

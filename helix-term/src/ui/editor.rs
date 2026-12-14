@@ -2948,7 +2948,7 @@ impl EditorView {
                         changes,
                     });
                     on_next_key = placeholder.then_some(Box::new(|cx, key| {
-                        if let Some(c) = key.char() {
+                        if let Some(c) = key.unmodified_char() {
                             let (view, doc) = current!(cx.editor);
                             if let Some(snippet) = &doc.active_snippet {
                                 doc.apply(&snippet.delete_placeholder(doc.text()), view.id);
@@ -3058,6 +3058,13 @@ impl EditorView {
     ) -> EventResult {
         if event.kind != MouseEventKind::Moved {
             self.handle_non_key_input(cxt)
+        }
+        if matches!(
+            event.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+        ) {
+            self.clear_completion(cxt.editor);
         }
 
         let config = cxt.editor.config();

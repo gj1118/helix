@@ -1346,7 +1346,7 @@ impl Tree {
     /// The container's weights are rewritten in proportion to the splits'
     /// current sizes (which keeps all the others exactly where they are)
     /// before the two neighbours are adjusted. The weights stay in the usual
-    /// unit (averaging [`DEFAULT_WEIGHT`]), so focus mode and keyboard
+    /// unit (averaging `DEFAULT_WEIGHT`), so focus mode and keyboard
     /// resizing keep working afterwards. Any "focus mode" expansion in the
     /// container ends, as the weights now describe the real sizes.
     pub fn drag_divider(&mut self, divider: SplitDivider, row: u16, column: u16) -> bool {

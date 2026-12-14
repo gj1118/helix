@@ -1252,7 +1252,7 @@ impl LuaEngine {
         }
     }
 
-    /// Asks completion source `id` of `plugin` (see [`api::completion::complete`]).
+    /// Asks completion source `id` of `plugin` (see `api::completion::complete`).
     pub fn complete(
         &self,
         editor: &mut Editor,

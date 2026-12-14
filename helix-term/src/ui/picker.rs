@@ -121,7 +121,7 @@ pub enum CachedPreview {
     LargeFile,
     NotFound,
     Image(super::image_preview::ImagePreview),
-    /// The file is being read in the background, see [`MAX_FILE_SIZE_FOR_SYNC_PREVIEW`].
+    /// The file is being read in the background, see `MAX_FILE_SIZE_FOR_SYNC_PREVIEW`.
     Loading,
 }
 

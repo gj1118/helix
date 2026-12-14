@@ -36,7 +36,11 @@ fn test_editor() -> Editor {
         pull_all_documents_diagnostics: ch(),
         code_action_hint: ch(),
     };
-    let config = Arc::new(ArcSwap::from_pointee(Config::default()));
+    // LF line endings everywhere (Windows' native ones are CRLF): the tests are about edits.
+    let config = Arc::new(ArcSwap::from_pointee(Config {
+        default_line_ending: helix_view::editor::LineEndingConfig::LF,
+        ..Config::default()
+    }));
     let mut editor = Editor::new(
         Rect::new(0, 0, 120, 40),
         Arc::new(helix_view::theme::Loader::new(&[])),
@@ -909,7 +913,8 @@ fn buffer_info_and_language() {
         }, "|")
         "#,
     );
-    let line_ending = if cfg!(windows) { "crlf" } else { "lf" };
+    // (the test editor's default, on every platform)
+    let line_ending = "lf";
     assert_eq!(
         result,
         format!("nil|rust|{line_ending}|UTF-8|number|false|number")
@@ -1312,9 +1317,14 @@ fn the_quicklist_is_set_read_and_shown() {
         }, "|")
         "#,
     );
+    // paths are made absolute: `D:\tmp\a.txt` on Windows
+    let a = helix_stdx::path::canonicalize("/tmp/a.txt");
     assert_eq!(
         result,
-        "3|/tmp/a.txt|3|first|true|2|1|0|needs a `path` or a `buffer`"
+        format!(
+            "3|{}|3|first|true|2|1|0|needs a `path` or a `buffer`",
+            a.display()
+        )
     );
     assert_eq!(*ui.quickfix.lock(), [true, false]);
 }
@@ -1879,7 +1889,12 @@ fn decorations_follow_the_edits() {
 
 /// A ```lua example of the book that starts with `start`.
 fn book_example(start: &str) -> &'static str {
-    let book = include_str!("../../../book/src/plugins.md");
+    // (checked out with CRLF line endings on Windows)
+    let book: &'static str = Box::leak(
+        include_str!("../../../book/src/plugins.md")
+            .replace("\r\n", "\n")
+            .into_boxed_str(),
+    );
     let begin = book.find(start).expect("the example is in the book");
     let end = begin + book[begin..].find("```").expect("the example ends");
     &book[begin..end]
@@ -2099,7 +2114,8 @@ fn explorer_decorations_of_plugins_are_kept_apart() {
         )
         .unwrap();
     let decorations: Vec<helix_view::explorer::ExplorerDecoration> =
-        editor.plugin_explorer.decorations[&std::path::PathBuf::from(path)].clone();
+        // (paths are made absolute: `D:\tmp\a.txt` on Windows)
+        editor.plugin_explorer.decorations[&helix_stdx::path::canonicalize(path)].clone();
     assert_eq!(decorations.len(), 2);
     let first = &decorations[0];
     let (plugin, text, style): (&str, &str, Option<&str>) =
@@ -2309,7 +2325,8 @@ fn quickfix_marks_and_actions() {
         "##,
     )
     .unwrap();
-    let path = std::path::Path::new("/tmp/a.rs");
+    // (paths are made absolute: `D:\tmp\a.rs` on Windows)
+    let path = &helix_stdx::path::canonicalize("/tmp/a.rs");
     let marks: Vec<(String, Option<String>)> = editor
         .plugin_quickfix_marks
         .get(path, 2)
@@ -2335,7 +2352,10 @@ fn quickfix_marks_and_actions() {
         )
         .unwrap();
     let result: String = lua(&engine).globals().get("result").unwrap();
-    assert_eq!(result, "/tmp/a.rs|false|3|5|integer|a.rs:3 fn main");
+    assert_eq!(
+        result,
+        format!("{}|false|3|5|integer|a.rs:3 fn main", path.display())
+    );
 
     // an entry of a buffer without a file
     let doc = editor.tree.get(editor.tree.focus).doc;

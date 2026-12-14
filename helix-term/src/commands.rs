@@ -2207,7 +2207,7 @@ fn repeat_last_motion(cx: &mut Context) {
     cx.editor.repeat_last_motion(cx.count())
 }
 
-/// The name of [`repeat_last_insert`], which the editor view runs itself for a key.
+/// The name of `repeat_last_insert`, which the editor view runs itself for a key.
 pub const REPEAT_LAST_INSERT: &str = "repeat_last_insert";
 
 /// `.`: the command that entered insert mode last, and what was typed there, again. From a
@@ -2251,17 +2251,15 @@ fn replace(cx: &mut Context) {
         let (view, doc) = current!(cx.editor);
         let ch: Option<&str> = match event {
             KeyEvent {
-                code: KeyCode::Char(ch),
-                ..
-            } => Some(ch.encode_utf8(&mut buf[..])),
-            KeyEvent {
                 code: KeyCode::Enter,
                 ..
             } => Some(doc.line_ending.as_str()),
             KeyEvent {
                 code: KeyCode::Tab, ..
             } => Some("\t"),
-            _ => None,
+            _ => event
+                .unmodified_char()
+                .map(|ch| &*ch.encode_utf8(&mut buf[..])),
         };
 
         let selection = doc.selection(view.id);
@@ -2420,7 +2418,9 @@ pub fn scroll(cx: &mut Context, offset: usize, direction: Direction, sync_cursor
                 &text_fmt,
                 &annotations,
             );
-            head += (off != 0) as usize;
+            if off != 0 {
+                head = next_grapheme_boundary(doc_text, head);
+            }
             if head <= cursor {
                 return;
             }
@@ -5486,25 +5486,6 @@ fn continued_line_comment_token<'a>(
         return None;
     }
     if let Some(syntax) = doc.syntax() {
-        // A comment token outside a comment, like `#` in a string, doesn't start a comment.
-        // Languages without a `comment.around` textobject keep continuing it.
-        let pos = byte_pos as u32;
-        let in_comment = syntax
-            .layers_for_byte_range(pos, pos)
-            .filter_map(|layer| {
-                let layer = syntax.layer(layer);
-                loader.textobject_query(layer.language)?.capture_covers(
-                    "comment.around",
-                    &layer.tree()?.root_node(),
-                    text,
-                    pos,
-                )
-            })
-            .reduce(|a, b| a || b);
-        if in_comment == Some(false) {
-            return None;
-        }
-
         let mut token = None;
         for layer in syntax.layers_for_byte_range(byte_pos as u32, byte_pos as u32) {
             let config = loader.language(syntax.layer(layer).language).config();
@@ -5512,7 +5493,9 @@ fn continued_line_comment_token<'a>(
                 token = comment::get_comment_token(text, tokens, line_num).or(token);
             }
         }
-        token
+        // A comment token outside a comment, like `#` in a string, doesn't start a comment.
+        // Languages that don't highlight comments always continue the comment.
+        token.filter(|_| syntax.is_comment_at(text, loader, byte_pos as u32) != Some(false))
     } else {
         doc.language_config()
             .and_then(|config| config.comment_tokens.as_ref())
@@ -6132,11 +6115,13 @@ fn goto_next_change_impl(cx: &mut Context, direction: Direction) {
 /// Additions and modifications cover the added and modified ranges.
 /// Deletions are represented as the point at the start of the deletion hunk.
 fn hunk_range(hunk: Hunk, text: RopeSlice) -> Range {
-    let anchor = text.line_to_char(hunk.after.start as usize);
+    // The diff is computed asynchronously, so `hunk` may predate the latest edit.
+    let line_to_char = |line: u32| text.line_to_char((line as usize).min(text.len_lines()));
+    let anchor = line_to_char(hunk.after.start);
     let head = if hunk.after.is_empty() {
-        anchor + 1
+        (anchor + 1).min(text.len_chars())
     } else {
-        text.line_to_char(hunk.after.end as usize)
+        line_to_char(hunk.after.end)
     };
 
     Range::new(anchor, head)
@@ -7243,7 +7228,8 @@ fn format_selections(cx: &mut Context) {
                     if !editor.tree.contains(view_id) {
                         return;
                     }
-                    let Some(doc) = editor.document_mut(doc_id) else {
+                    let view = editor.tree.get_mut(view_id);
+                    let Some(doc) = editor.documents.get_mut(&doc_id) else {
                         return;
                     };
                     // Updating a desynced document causes problems with applying the transaction
@@ -7251,6 +7237,7 @@ fn format_selections(cx: &mut Context) {
                         return;
                     }
                     doc.apply(&transaction, view_id);
+                    doc.append_changes_to_history(view);
                 })
                 .await
             }
@@ -8112,7 +8099,7 @@ fn select_register(cx: &mut Context) {
     ));
     cx.on_next_key(move |cx, event| {
         cx.editor.autoinfo = None;
-        if let Some(ch) = event.char() {
+        if let Some(ch) = event.unmodified_char() {
             cx.editor.selected_register = Some(ch);
         }
     })
@@ -8128,7 +8115,7 @@ fn insert_register(cx: &mut Context) {
     ));
     cx.on_next_key(move |cx, event| {
         cx.editor.autoinfo = None;
-        if let Some(ch) = event.char() {
+        if let Some(ch) = event.unmodified_char() {
             cx.register = Some(ch);
             paste(
                 cx.editor,
@@ -8149,7 +8136,7 @@ fn copy_between_registers(cx: &mut Context) {
     cx.on_next_key(move |cx, event| {
         cx.editor.autoinfo = None;
 
-        let Some(source) = event.char() else {
+        let Some(source) = event.unmodified_char() else {
             return;
         };
 
@@ -8166,7 +8153,7 @@ fn copy_between_registers(cx: &mut Context) {
         cx.on_next_key(move |cx, event| {
             cx.editor.autoinfo = None;
 
-            let Some(dest) = event.char() else {
+            let Some(dest) = event.unmodified_char() else {
                 return;
             };
 
@@ -9070,7 +9057,7 @@ fn shell_keep_pipe(cx: &mut Context) {
             .map(|range| (*range, range.slice(text).into()))
             .collect();
 
-        // The commands run in the background so the editor stays responsive.
+        // Held until the commands exit (see `run_shell_job`).
         let guard = ShellJobGuard::new();
         let job = async move {
             let mut kept = Vec::with_capacity(inputs.len());
@@ -9103,7 +9090,7 @@ fn shell_keep_pipe(cx: &mut Context) {
             }));
             Ok(call)
         };
-        cx.jobs.callback(job);
+        run_shell_job(cx, job);
     });
 }
 
@@ -9225,8 +9212,8 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
     // the output takes the document's line endings
     let line_ending = doc.line_ending;
 
-    // The command runs in the background so the editor stays responsive; its
-    // output is applied afterwards, as long as the document did not change.
+    // Held until the command exits (see `run_shell_job`); its output is applied as long
+    // as the document did not change.
     let guard = ShellJobGuard::new();
     let job = async move {
         let mut outputs: Vec<Tendril> = Vec::with_capacity(inputs.len());
@@ -9267,7 +9254,22 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
         }));
         Ok(call)
     };
-    cx.jobs.callback(job);
+    run_shell_job(cx, job);
+}
+
+/// Runs a shell command's `job` to the end on the editor's thread, as upstream Helix does:
+/// until the command exits, the editor neither draws nor reads keys, so a program that takes
+/// over the terminal (yazi, lazygit, fzf...) has it to itself, and keys typed meanwhile come
+/// after the output. The job's callback is applied right away when it only needs the editor,
+/// else next.
+pub(crate) fn run_shell_job(
+    cx: &mut compositor::Context,
+    job: impl std::future::Future<Output = anyhow::Result<job::Callback>> + Send + 'static,
+) {
+    match tokio::task::block_in_place(|| helix_lsp::block_on(job)) {
+        Ok(job::Callback::Editor(apply)) => apply(cx.editor),
+        result => cx.jobs.callback(async move { result }),
+    }
 }
 
 /// Inserts the output of a shell command for each selection range.
@@ -9628,7 +9630,7 @@ fn goto_next_tabstop_impl(cx: &mut Context, direction: Direction) {
     }
     if cx.editor.mode() == Mode::Insert {
         cx.on_next_key_fallback(|cx, key| {
-            if let Some(c) = key.char() {
+            if let Some(c) = key.unmodified_char() {
                 let (view, doc) = current!(cx.editor);
                 if let Some(snippet) = &doc.active_snippet {
                     doc.apply(&snippet.delete_placeholder(doc.text()), view.id);

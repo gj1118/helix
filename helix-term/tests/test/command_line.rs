@@ -185,3 +185,16 @@ async fn percent_escaping() -> anyhow::Result<()> {
     .await?;
     Ok(())
 }
+
+/// `%sh{...}` waits for its command however long it runs, as in upstream Helix: a program the
+/// user works in (yazi, fzf...) is not stopped under them. (It was stopped after 10 seconds.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_expansion_waits_for_its_command() -> anyhow::Result<()> {
+    test_statusline(
+        r#":echo %sh{sleep 11; echo "still here"}"#,
+        "still here",
+        Severity::Info,
+    )
+    .await
+}

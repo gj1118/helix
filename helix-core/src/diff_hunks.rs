@@ -180,8 +180,8 @@ fn line_strs<'a>(text: RopeSlice<'a>, copy: &'a str) -> Vec<&'a str> {
 }
 
 /// The words that changed between the two sides of `hunk` (of `left` and `right`): none for
-/// additions and removals, nor for hunks too big to be worth it (see [`MAX_WORD_DIFF_LINES`]
-/// and [`MAX_WORD_DIFF_CHARS`]).
+/// additions and removals, nor for hunks too big to be worth it (see `MAX_WORD_DIFF_LINES`
+/// and `MAX_WORD_DIFF_CHARS`).
 pub fn hunk_words(
     left: RopeSlice,
     right: RopeSlice,

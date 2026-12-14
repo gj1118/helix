@@ -5,7 +5,7 @@
 //! watcher stops when the value is dropped.
 //!
 //! The watches are set up on a background thread, so opening a picker never waits
-//! for them. How depends on the platform (see [`Strategy`]):
+//! for them. How depends on the platform (see `Strategy`):
 //!
 //! - Where the OS watches a tree natively (FSEvents on macOS, ReadDirectoryChangesW
 //!   on Windows), the root is watched recursively in one call, which doesn't walk
@@ -14,7 +14,7 @@
 //!   whole tree and adds a watch per directory, ignored ones included. So the tree
 //!   is walked like the file picker does: ignored directories (`.gitignore`,
 //!   `.ignore`), `.git` (except its top level) and noise such as `target` are
-//!   skipped, and at most [`MAX_WATCHED_DIRS`] directories are watched.
+//!   skipped, and at most `MAX_WATCHED_DIRS` directories are watched.
 
 use std::{
     path::{Component, Path, PathBuf},

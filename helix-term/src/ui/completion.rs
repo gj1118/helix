@@ -6,7 +6,7 @@ use crate::{
     handlers::completion::{trigger_auto_completion, CompletionResponse, ResolveHandler},
 };
 use helix_core::snippets::{ActiveSnippet, RenderedSnippet, Snippet};
-use helix_core::{self as core, chars, fuzzy::MATCHER, Change, Transaction};
+use helix_core::{self as core, chars, fuzzy::MATCHER, Assoc, Change, Transaction};
 use helix_lsp::{lsp, util, OffsetEncoding};
 use helix_view::editor::CompletionHighlightType;
 use helix_view::icons::ICONS;
@@ -335,6 +335,7 @@ impl Completion {
                             }) => (transaction, None, snippet, None),
                         };
 
+                        let original = doc.text().clone();
                         doc.apply(&transaction, view.id);
                         let placeholder = snippet.is_some();
                         if let Some(snippet) = snippet {
@@ -353,11 +354,30 @@ impl Completion {
                         // TODO: add additional _edits to completion_changes?
                         if let Some((additional_edits, offset_encoding)) = additional_edits {
                             if !additional_edits.is_empty() {
-                                let transaction = util::generate_transaction_from_edits(
-                                    doc.text(),
+                                // The spec places these in the text before the completion:
+                                // they are mapped through it.
+                                let edits = util::generate_transaction_from_edits(
+                                    &original,
                                     additional_edits,
                                     offset_encoding, // TODO: should probably transcode in Client
                                 );
+                                let completion = transaction.changes();
+                                let changes: Vec<_> = edits
+                                    .changes_iter()
+                                    .map(|(from, to, text)| {
+                                        if from == to {
+                                            let pos = completion.map_pos(from, Assoc::Before);
+                                            (pos, pos, text)
+                                        } else {
+                                            let from = completion.map_pos(from, Assoc::After);
+                                            let to =
+                                                completion.map_pos(to, Assoc::Before).max(from);
+                                            (from, to, text)
+                                        }
+                                    })
+                                    .collect();
+                                let transaction =
+                                    Transaction::change(doc.text(), changes.into_iter());
                                 doc.apply(&transaction, view.id);
                             }
                         }

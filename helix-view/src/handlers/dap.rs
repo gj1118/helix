@@ -602,7 +602,7 @@ fn open_path_of_same_file(editor: &Editor, path: PathBuf) -> PathBuf {
 }
 
 /// Names the sources of `frames` by the paths of the buffers already open for them, see
-/// [`open_path_of_same_file`]: the gutter, inline values and the stack frame picker find a
+/// `open_path_of_same_file`: the gutter, inline values and the stack frame picker find a
 /// frame's buffer by its path.
 pub fn with_open_buffer_paths(
     editor: &Editor,
