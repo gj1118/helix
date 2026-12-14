@@ -1597,3 +1597,34 @@ async fn test_reflow_selections_in_one_paragraph() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A shell command holds the editor until it exits, as in upstream Helix: a program that takes
+/// over the terminal (yazi, lazygit, fzf...) has it to itself, and the keys typed meanwhile
+/// come after its output. (Run in the background, the keys were taken while it ran and the
+/// output thrown away: "the document changed".)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_commands_hold_the_editor_until_they_exit() -> anyhow::Result<()> {
+    for command in [":insert-output", ":append-output", ":pipe"] {
+        let mut app = helpers::AppBuilder::new()
+            .with_input_text("#[a|]#\n")
+            .build()?;
+        test_key_sequence(
+            &mut app,
+            Some(&format!("{command} sleep 0.5; printf hi<ret>Ix<esc>")),
+            Some(&|app| {
+                let text = helix_view::doc!(app.editor).text().to_string();
+                assert!(text.contains("hi"), "{command}: {text:?}");
+                assert!(text.starts_with('x'), "{command}: {text:?}");
+                assert!(
+                    !app.editor.get_status().is_some_and(|(status, _)| status.contains("changed")),
+                    "{command}: {:?}",
+                    app.editor.get_status()
+                );
+            }),
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}

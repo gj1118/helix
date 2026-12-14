@@ -3230,7 +3230,7 @@ fn run_shell_command(
         ));
         Ok(call)
     };
-    cx.jobs.callback(callback);
+    crate::commands::run_shell_job(cx, callback);
 
     Ok(())
 }

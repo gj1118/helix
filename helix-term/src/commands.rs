@@ -9070,7 +9070,7 @@ fn shell_keep_pipe(cx: &mut Context) {
             .map(|range| (*range, range.slice(text).into()))
             .collect();
 
-        // The commands run in the background so the editor stays responsive.
+        // Held until the commands exit (see `run_shell_job`).
         let guard = ShellJobGuard::new();
         let job = async move {
             let mut kept = Vec::with_capacity(inputs.len());
@@ -9103,7 +9103,7 @@ fn shell_keep_pipe(cx: &mut Context) {
             }));
             Ok(call)
         };
-        cx.jobs.callback(job);
+        run_shell_job(cx, job);
     });
 }
 
@@ -9225,8 +9225,8 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
     // the output takes the document's line endings
     let line_ending = doc.line_ending;
 
-    // The command runs in the background so the editor stays responsive; its
-    // output is applied afterwards, as long as the document did not change.
+    // Held until the command exits (see `run_shell_job`); its output is applied as long
+    // as the document did not change.
     let guard = ShellJobGuard::new();
     let job = async move {
         let mut outputs: Vec<Tendril> = Vec::with_capacity(inputs.len());
@@ -9267,7 +9267,22 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
         }));
         Ok(call)
     };
-    cx.jobs.callback(job);
+    run_shell_job(cx, job);
+}
+
+/// Runs a shell command's `job` to the end on the editor's thread, as upstream Helix does:
+/// until the command exits, the editor neither draws nor reads keys, so a program that takes
+/// over the terminal (yazi, lazygit, fzf...) has it to itself, and keys typed meanwhile come
+/// after the output. The job's callback is applied right away when it only needs the editor,
+/// else next.
+pub(crate) fn run_shell_job(
+    cx: &mut compositor::Context,
+    job: impl std::future::Future<Output = anyhow::Result<job::Callback>> + Send + 'static,
+) {
+    match tokio::task::block_in_place(|| helix_lsp::block_on(job)) {
+        Ok(job::Callback::Editor(apply)) => apply(cx.editor),
+        result => cx.jobs.callback(async move { result }),
+    }
 }
 
 /// Inserts the output of a shell command for each selection range.
