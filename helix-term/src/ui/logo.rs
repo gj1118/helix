@@ -9,7 +9,7 @@ use tui::text::{Span, Spans};
 
 /// The mark at 15 by 24 pixels: 15 columns, 12 rows.
 ///
-/// Each letter is a color of the mark ([`mark_color`]), `.` is no pixel.
+/// Each letter is a color of the mark (`mark_color`), `.` is no pixel.
 pub const MARK_SMALL: [&str; 24] = [
     "p..............",
     "ppp............",

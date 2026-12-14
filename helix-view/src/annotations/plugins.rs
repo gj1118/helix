@@ -55,7 +55,7 @@ pub fn pinned_annotations(
 }
 
 /// Whether the inline annotations of a line all drop to a virtual line below it: when
-/// the first one would start with less than [`MIN_INLINE_WIDTH`] columns left, or when
+/// the first one would start with less than `MIN_INLINE_WIDTH` columns left, or when
 /// they would (conservatively estimated) not fit before the edge of the view.
 pub fn inline_annotations_drop(
     line_annots: &[PluginAnnotation],

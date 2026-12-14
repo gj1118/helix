@@ -2207,7 +2207,7 @@ fn repeat_last_motion(cx: &mut Context) {
     cx.editor.repeat_last_motion(cx.count())
 }
 
-/// The name of [`repeat_last_insert`], which the editor view runs itself for a key.
+/// The name of `repeat_last_insert`, which the editor view runs itself for a key.
 pub const REPEAT_LAST_INSERT: &str = "repeat_last_insert";
 
 /// `.`: the command that entered insert mode last, and what was typed there, again. From a

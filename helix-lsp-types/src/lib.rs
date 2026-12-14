@@ -1628,7 +1628,7 @@ pub struct ClientCapabilities {
 
     /// Unofficial UT8-offsets extension.
     ///
-    /// See https://clangd.llvm.org/extensions.html#utf-8-offsets.
+    /// See <https://clangd.llvm.org/extensions.html#utf-8-offsets>.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg(feature = "proposed")]
     pub offset_encoding: Option<Vec<String>>,
@@ -1741,7 +1741,7 @@ pub struct InitializeResult {
 
     /// Unofficial UT8-offsets extension.
     ///
-    /// See https://clangd.llvm.org/extensions.html#utf-8-offsets.
+    /// See <https://clangd.llvm.org/extensions.html#utf-8-offsets>.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg(feature = "proposed")]
     pub offset_encoding: Option<String>,
