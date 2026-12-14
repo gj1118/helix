@@ -226,7 +226,8 @@ fn run_shell(
     // A background process the command started may keep the pipes open: what it wrote
     // within a moment is taken, it is not waited for.
     let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-        rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+        rx.recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default()
     };
     Ok(std::process::Output {
         status,
@@ -411,12 +412,7 @@ mod shell_expansion_tests {
         use std::time::{Duration, Instant};
         let shell = ["sh".to_string(), "-c".to_string()];
         // a quick command: its output, whatever its size
-        let output = run_shell(
-            &shell,
-            "printf hi; head -c 200000 /dev/zero",
-            None,
-        )
-        .unwrap();
+        let output = run_shell(&shell, "printf hi; head -c 200000 /dev/zero", None).unwrap();
         assert!(output.status.success());
         assert_eq!(&output.stdout[..2], b"hi");
         assert_eq!(output.stdout.len(), 200_002_usize);

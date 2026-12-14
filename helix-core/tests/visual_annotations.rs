@@ -12,7 +12,6 @@ fn wrapped(width: u16) -> TextFormat {
         soft_wrap: true,
         viewport_width: width,
         max_indent_retain: 0,
-        wrap_indicator: "".into(),
         ..TextFormat::default()
     }
 }

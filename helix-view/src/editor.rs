@@ -3793,11 +3793,11 @@ impl Editor {
         // This blocks the main tokio task, so it runs outside the cooperative budget: once
         // the budget is spent (a workspace edit with many file operations), the replies and the
         // timeouts would all stay pending forever.
-        let responses = helix_lsp::block_on(tokio::task::unconstrained(
-            futures_util::future::join_all(requests.into_iter().map(
+        let responses = helix_lsp::block_on(
+            tokio::task::unconstrained(futures_util::future::join_all(requests.into_iter().map(
                 |(offset_encoding, request)| async move { (offset_encoding, request.await) },
-            )),
-        ));
+            ))),
+        );
         for (offset_encoding, response) in responses {
             let edit = match response {
                 Ok(edit) => edit.unwrap_or_default(),

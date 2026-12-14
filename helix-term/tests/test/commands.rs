@@ -1617,7 +1617,9 @@ async fn shell_commands_hold_the_editor_until_they_exit() -> anyhow::Result<()> 
                 assert!(text.contains("hi"), "{command}: {text:?}");
                 assert!(text.starts_with('x'), "{command}: {text:?}");
                 assert!(
-                    !app.editor.get_status().is_some_and(|(status, _)| status.contains("changed")),
+                    !app.editor
+                        .get_status()
+                        .is_some_and(|(status, _)| status.contains("changed")),
                     "{command}: {:?}",
                     app.editor.get_status()
                 );
