@@ -97,6 +97,8 @@ enabled = false                         # skip this one
 | `plugin_dirs` | Directories to search for plugins. When set, the default directories are not searched. A leading `~` is expanded to the home directory, and a relative path is relative to the Helix config directory (`plugins` is `~/.config/helix/plugins` on Linux) | the default directories |
 | `plugins` | One `[[plugins.plugins]]` entry per plugin to configure: `name`, `enabled` (default `true`), `config`, a table the plugin reads with `helix.get_config()`, and `permissions`, what it may do beyond the defaults (see [Permissions](#permissions)) | `[]` |
 
+The plugins of a directory are loaded in the order of their folders' names.
+
 Only the plugins with an entry are loaded: a plugin directory found in `plugin_dirs` without
 one runs nothing, and a line in the log (`:log-open`) says it was not loaded, with its path.
 An entry with the name alone loads the plugin with the default permissions (`read` and `ui`):
