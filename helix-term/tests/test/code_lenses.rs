@@ -13,7 +13,7 @@ fn lang_conf(log: &std::path::Path) -> String {
         r#"
         [language-server.fake-lens]
         command = "python3"
-        args = ["{server}", "{log}"]
+        args = ['{server}', '{log}']
 
         [[language]]
         name = "rust"

@@ -60,7 +60,7 @@ fn hundred_lines() -> String {
 async fn send_keys(app: &mut Application, keys: &str) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for key in helix_view::input::parse_macro(keys)? {
-        tx.send(Ok(termina::Event::Key(key.into())))?;
+        tx.send(Ok(helpers::event::Event::Key(key.into())))?;
     }
     let mut stream = UnboundedReceiverStream::new(rx);
     app.event_loop_until_idle(&mut stream).await;
@@ -453,16 +453,18 @@ async fn the_handle_moves_by_eighths_of_rows() -> anyhow::Result<()> {
 /// A mouse event at `column`, `row`.
 async fn mouse(
     app: &mut Application,
-    kind: termina::event::MouseEventKind,
+    kind: helpers::event::MouseEventKind,
     column: u16,
     row: u16,
 ) -> anyhow::Result<()> {
+    use helpers::event::{Event, KeyModifiers, MouseEvent};
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    tx.send(Ok(termina::Event::Mouse(termina::event::MouseEvent {
+    tx.send(Ok(Event::Mouse(MouseEvent {
         kind,
         column,
         row,
-        modifiers: termina::event::Modifiers::empty(),
+        modifiers: KeyModifiers::empty(),
     })))?;
     app.event_loop_until_idle(&mut UnboundedReceiverStream::new(rx))
         .await;
@@ -474,7 +476,7 @@ async fn mouse(
 /// the view goes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_click_and_a_drag_on_the_bar_scroll() -> anyhow::Result<()> {
-    use termina::event::{MouseButton, MouseEventKind};
+    use helpers::event::{MouseButton, MouseEventKind};
     let toml = format!("{COLOURED}\n[editor]\nmouse = true\n")
         .replace("[editor]\ntrue-color = true\n", "")
         .replace(

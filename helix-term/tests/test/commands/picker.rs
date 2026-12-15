@@ -274,7 +274,7 @@ const PREVIEWED: &str = "a line only the preview shows";
 async fn send_keys(app: &mut Application, keys: &str) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for key in helix_view::input::parse_macro(keys)? {
-        tx.send(Ok(termina::Event::Key(key.into())))?;
+        tx.send(Ok(helpers::event::Event::Key(key.into())))?;
     }
     let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
     app.event_loop_until_idle(&mut stream).await;

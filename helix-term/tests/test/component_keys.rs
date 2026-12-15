@@ -149,7 +149,7 @@ async fn the_replace_key_of_global_search_can_be_bound() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_keys_of_a_pickers_own_actions_can_be_bound() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let dir_path = dir.path().canonicalize()?;
+    let dir_path = helpers::real_path(dir.path())?;
     let doomed = dir_path.join("doomed.txt");
     let kept = dir_path.join("kept.txt");
     std::fs::write(&doomed, "x")?;

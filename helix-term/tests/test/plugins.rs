@@ -102,10 +102,7 @@ end)
     assert_eq!(changes(&app), before + 1);
 
     send_keys(&mut app, ":w<ret>").await?;
-    helpers::assert_file_has_content(
-        &mut file,
-        &LineFeedHandling::Native.apply(&format!("PRE {}abc\n", "x".repeat(21))),
-    )?;
+    helpers::assert_file_has_content(&mut file, &format!("PRE {}abc\n", "x".repeat(21)))?;
     let events = recorded(&app);
     let pre = events.iter().position(|e| e == "buffer_pre_save");
     let post = events.iter().position(|e| e == "buffer_post_save");
@@ -128,10 +125,7 @@ end)
     // `:wq` writes (running the hook again) and quits: the hook's edit doesn't block it.
     send_keys(&mut app, ":wq<ret>").await?;
     assert!(app.editor.should_close(), "{:?}", app.editor.get_status());
-    helpers::assert_file_has_content(
-        &mut file,
-        &LineFeedHandling::Native.apply(&format!("PRE PRE {}abc\n", "x".repeat(21))),
-    )?;
+    helpers::assert_file_has_content(&mut file, &format!("PRE PRE {}abc\n", "x".repeat(21)))?;
     Ok(())
 }
 
@@ -324,7 +318,11 @@ fn unknown_granted_permissions_are_config_errors() {
 }
 
 /// Sends terminal events (not keys) and runs the event loop until it is idle.
-async fn send_events(app: &mut Application, events: Vec<termina::Event>) -> anyhow::Result<()> {
+#[cfg(not(windows))]
+async fn send_events(
+    app: &mut Application,
+    events: Vec<helpers::event::Event>,
+) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for event in events {
         tx.send(Ok(event))?;
@@ -701,7 +699,7 @@ async fn plugins_run_commands_and_change_settings_and_buffers() -> anyhow::Resul
     )
     .await?;
     let saved = std::fs::read_to_string(other.path())?;
-    assert_eq!(saved, LineFeedHandling::Native.apply("edited other\n"));
+    assert_eq!(saved, "edited other\n");
     // the edit was in the background: the focused buffer is unchanged
     let text: String = helix_view::doc!(app.editor).text().to_string();
     assert_eq!(text, "one\ntwo\nthree\nfour\n");
@@ -840,7 +838,7 @@ async fn plugins_fill_and_show_the_quickfix_panel() -> anyhow::Result<()> {
 async fn plugins_follow_drive_and_decorate_the_explorer() -> anyhow::Result<()> {
     use helix_term::ui::explorer::{Explorer, EXPLORER_ID};
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     std::fs::create_dir(root.join("sub"))?;
     std::fs::write(root.join("a.txt"), "a\n")?;
     std::fs::write(root.join("sub/deep.txt"), "d\n")?;
@@ -1155,7 +1153,7 @@ async fn plugins_send_language_server_requests() -> anyhow::Result<()> {
         r#"
         [language-server.fake-plugin]
         command = "python3"
-        args = ["{server}", "{log}"]
+        args = ['{server}', '{log}']
 
         [[language]]
         name = "rust"
@@ -1366,7 +1364,7 @@ async fn annotations_align_to_the_right_edge() -> anyhow::Result<()> {
 async fn plugins_add_keys_and_texts_to_the_explorer() -> anyhow::Result<()> {
     use helix_term::ui::explorer::{Explorer, EXPLORER_ID};
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     std::fs::create_dir(root.join("sub"))?;
     std::fs::write(root.join("a.txt"), "a\n")?;
     let init = format!(
@@ -1423,7 +1421,7 @@ async fn plugins_add_keys_and_texts_to_the_explorer() -> anyhow::Result<()> {
         .find(|(_, row)| row.contains("a.txt"))
         .expect("a row of a.txt");
     assert!(row.contains("a.txt (2)"), "{row:?}");
-    assert!(row.contains("3 KB ★"), "{row:?}");
+    assert!(row.contains("★ 3 KB"), "{row:?}");
     let x: u16 = cell_column(row, "a.txt").unwrap();
     let name_fg: helix_view::graphics::Color = app.rendered_cell(x, y as u16).fg;
     assert_eq!(name_fg, helix_view::graphics::Color::Rgb(255, 0, 0));

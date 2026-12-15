@@ -11,7 +11,7 @@ fn lang_conf() -> String {
         r#"
         [language-server.fake-inline]
         command = "python3"
-        args = ["{server}"]
+        args = ['{server}']
 
         [[language]]
         name = "rust"

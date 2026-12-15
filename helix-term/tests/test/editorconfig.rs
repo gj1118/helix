@@ -8,7 +8,7 @@ use helix_view::Document;
 use std::path::Path;
 
 fn config(editor_config: bool) -> Config {
-    let mut config = helpers::test_config();
+    let mut config = helpers::test_config_lf();
     config.editor.notifications.enable = false;
     config.editor.editor_config = editor_config;
     config

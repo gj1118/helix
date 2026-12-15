@@ -30,11 +30,11 @@ fn lang_conf(log: &Path, servers: &[&str]) -> String {
         r#"
         [language-server.fake-full]
         command = "python3"
-        args = ["{server}", "{log}", "full"]
+        args = ['{server}', '{log}', "full"]
 
         [language-server.fake-links]
         command = "python3"
-        args = ["{server}", "{log}", "links"]
+        args = ['{server}', '{log}', "links"]
 
         [[language]]
         name = "rust"

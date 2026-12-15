@@ -25,7 +25,7 @@ async fn job_callbacks_run_during_a_burst_of_input() -> anyhow::Result<()> {
     // The input is all there already: at every turn of the event loop a key is ready.
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for key in helix_view::input::parse_macro(&"l".repeat(KEYS))? {
-        tx.send(Ok(termina::Event::Key(key.into())))?;
+        tx.send(Ok(helpers::event::Event::Key(key.into())))?;
     }
     let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
     app.event_loop_until_idle(&mut stream).await;
@@ -52,7 +52,7 @@ async fn a_callback_queued_before_a_key_does_not_act_on_what_the_key_opens() -> 
     });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for key in helix_view::input::parse_macro(":")? {
-        tx.send(Ok(termina::Event::Key(key.into())))?;
+        tx.send(Ok(helpers::event::Event::Key(key.into())))?;
     }
     let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
     app.event_loop_until_idle(&mut stream).await;
@@ -224,7 +224,8 @@ async fn language_server_messages_draw_by_what_they_change() -> anyhow::Result<(
     );
 
     // reports every 10 ms for 400 ms: a frame every 100 ms or so, not one every 33 ms
-    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<termina::Event>>();
+    let (_tx, rx) =
+        tokio::sync::mpsc::unbounded_channel::<std::io::Result<helpers::event::Event>>();
     let mut input = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
     helpers::send_keys(&mut app, "").await?;
     let before = app.frames_drawn();

@@ -23,6 +23,7 @@ fn cursor_line(app: &Application) -> usize {
 async fn a_failed_goto_leaves_no_selection_to_restore_in_another_buffer() -> anyhow::Result<()> {
     let file = helpers::temp_file_with_contents(TEN_LINES)?;
     let mut app = helpers::AppBuilder::new()
+        .with_config(helpers::test_config_lf())
         .with_file(file.path(), None)
         .build()?;
 
@@ -55,6 +56,7 @@ async fn a_failed_goto_leaves_no_selection_to_restore_in_another_buffer() -> any
 async fn a_goto_preview_is_not_restored_past_the_end_of_the_text() -> anyhow::Result<()> {
     let file = helpers::temp_file_with_contents(TEN_LINES)?;
     let mut app = helpers::AppBuilder::new()
+        .with_config(helpers::test_config_lf())
         .with_file(file.path(), None)
         .build()?;
     helpers::send_keys(&mut app, ":new<ret>").await?;
