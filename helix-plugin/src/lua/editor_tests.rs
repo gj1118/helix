@@ -2113,9 +2113,10 @@ fn explorer_decorations_of_plugins_are_kept_apart() {
             &format!(r#"helix.explorer.decorate({path:?}, {{ text = "★" }})"#),
         )
         .unwrap();
+    // (paths are made absolute: `D:\tmp\a.txt` on Windows)
+    let decorated: std::path::PathBuf = helix_stdx::path::canonicalize(path);
     let decorations: Vec<helix_view::explorer::ExplorerDecoration> =
-        // (paths are made absolute: `D:\tmp\a.txt` on Windows)
-        editor.plugin_explorer.decorations[&helix_stdx::path::canonicalize(path)].clone();
+        editor.plugin_explorer.decorations[&decorated].clone();
     assert_eq!(decorations.len(), 2);
     let first = &decorations[0];
     let (plugin, text, style): (&str, &str, Option<&str>) =
@@ -2135,7 +2136,7 @@ fn explorer_decorations_of_plugins_are_kept_apart() {
         &format!("helix.explorer.decorate({path:?}, nil)"),
     )
     .unwrap();
-    let left: Vec<String> = editor.plugin_explorer.decorations[&std::path::PathBuf::from(path)]
+    let left: Vec<String> = editor.plugin_explorer.decorations[&decorated]
         .iter()
         .map(|d| d.plugin.clone())
         .collect();

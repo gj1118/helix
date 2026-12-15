@@ -396,9 +396,12 @@ mod tests {
     }
 
     fn python_grammar() -> Grammar {
-        // PATCH (helix fork): Helix's own grammar (tree-house's test grammars are not here).
-        let so = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/grammars/python.so");
-        unsafe { Grammar::new("python", &so) }.expect("python grammar")
+        // PATCH (helix fork): Helix's own grammar (tree-house's test grammars are not here),
+        // named as helix-loader builds it: `.so`, `.dylib` on macOS, `.dll` on Windows.
+        let library = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../runtime/grammars/python")
+            .with_extension(std::env::consts::DLL_EXTENSION);
+        unsafe { Grammar::new("python", &library) }.expect("python grammar")
     }
 
     /// Regression test: when all captures in a pattern are disabled via
