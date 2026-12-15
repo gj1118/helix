@@ -276,8 +276,8 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(not(unix))]
     {
         // Windows file systems are case-insensitive.
-        let lower = |path: &Path| path.as_os_str().to_string_lossy().to_lowercase();
-        a.parent() == b.parent() && lower(a) == lower(b)
+        let name = |path: &Path| Some(path.file_name()?.to_string_lossy().to_lowercase());
+        a.parent() == b.parent() && name(a) == name(b)
     }
 }
 

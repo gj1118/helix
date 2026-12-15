@@ -456,10 +456,9 @@ mod tests {
         );
         let plugins = config.plugin_config();
         assert!(!plugins.enabled);
-        assert_eq!(
-            plugins.plugin_dirs,
-            [std::path::PathBuf::from("/tmp/plugins")]
-        );
+        // (on Windows a path without a drive is on the one of the config directory)
+        let rooted = |dir: &str| helix_loader::config_dir().join(dir);
+        assert_eq!(plugins.plugin_dirs, [rooted("/tmp/plugins")]);
         assert_eq!(plugins.plugins[0].name, "greeter");
         assert_eq!(plugins.plugins[0].config["nested"]["level"], 2);
         assert!(plugins.plugins[0].enabled);
@@ -483,7 +482,7 @@ mod tests {
                 home.join("helix-plugins"),
                 home.clone(),
                 helix_loader::config_dir().join("local/plugins"),
-                std::path::PathBuf::from("/abs/~/x"),
+                rooted("/abs/~/x"),
             ]
         );
 
