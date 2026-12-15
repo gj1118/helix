@@ -90,7 +90,7 @@ type Terminal = tui::terminal::Terminal<TerminalBackend>;
 pub struct Application {
     pub compositor: Compositor,
     terminal: Terminal,
-    /// What gives the terminal to a shell command writes (the backend's `restore_sequence`),
+    /// What gives the terminal to a shell command writes (the backend's `handover_sequence`),
     /// kept as the frames change it (see `TtyHandover`).
     #[cfg(all(unix, not(feature = "integration")))]
     handover_sequence: Option<Arc<std::sync::Mutex<String>>>,
@@ -789,7 +789,7 @@ impl Application {
         // What gives the terminal back depends on the settings (the mouse...): kept current.
         #[cfg(all(unix, not(feature = "integration")))]
         if let Some(sequence) = &self.handover_sequence {
-            let current = self.terminal.backend().restore_sequence();
+            let current = self.terminal.backend().handover_sequence();
             let mut kept = sequence.lock().unwrap_or_else(|err| err.into_inner());
             if *kept != current {
                 *kept = current;
@@ -1616,6 +1616,16 @@ impl Application {
         #[cfg(not(windows))]
         use termina::escape::csi;
 
+        // A key that ends the keys of a menu (the Space menu...) with a command: a frame
+        // without the menu first. A shell command the key runs gets the terminal with the
+        // editor's screen on it (see `terminal_handover`), which would still show the menu.
+        if let Ok(terminal_event) = &event {
+            if self.editor.autoinfo.is_some() && self.ends_a_menu(terminal_event) {
+                self.editor.autoinfo = None;
+                self.render().await;
+            }
+        }
+
         let mut cx = crate::compositor::Context {
             editor: &mut self.editor,
             jobs: &mut self.jobs,
@@ -1775,6 +1785,35 @@ impl Application {
         if (should_redraw || released) && !self.editor.should_close() {
             self.render().await;
         }
+    }
+
+    /// Whether `event` is a key that ends the keys pending in the editor view with a command
+    /// (see `Keymaps::ends_with_command`).
+    fn ends_a_menu(&mut self, event: &TerminalEvent) -> bool {
+        #[cfg(not(windows))]
+        if let termina::Event::Key(termina::event::KeyEvent {
+            kind: termina::event::KeyEventKind::Release,
+            ..
+        }) = event
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if let crossterm::event::Event::Key(crossterm::event::KeyEvent {
+            kind: crossterm::event::KeyEventKind::Release,
+            ..
+        }) = event
+        {
+            return false;
+        }
+        let helix_view::input::Event::Key(key) = helix_view::input::Event::from(event.clone())
+        else {
+            return false;
+        };
+        let mode = self.editor.mode();
+        self.compositor
+            .find::<ui::EditorView>()
+            .is_some_and(|view| view.keymaps.ends_with_command(mode, key))
     }
 
     /// Tells the terminal about the pointer shape the last mouse event asked
@@ -2434,7 +2473,7 @@ impl Application {
         #[cfg(all(unix, not(feature = "integration")))]
         if let Some(sequence) = &self.handover_sequence {
             *sequence.lock().unwrap_or_else(|err| err.into_inner()) =
-                self.terminal.backend().restore_sequence();
+                self.terminal.backend().handover_sequence();
         }
 
         self.event_loop(input_stream).await;
@@ -2784,9 +2823,9 @@ impl LspRedraw {
 }
 
 /// Gives the terminal to a shell command the editor waits for (see `terminal_handover`): writes
-/// what the backend's `restore` writes, then sets the terminal's own mode back (the one it had
-/// before the editor claimed it). The application claims the terminal again before its next
-/// frame.
+/// what the backend's `restore` writes but the screen (the editor's stays on it, under the
+/// program), then sets the terminal's own mode back (the one it had before the editor claimed
+/// it). The application claims the terminal again before its next frame.
 #[cfg(all(unix, not(feature = "integration")))]
 struct TtyHandover {
     tty: std::fs::File,

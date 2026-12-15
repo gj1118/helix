@@ -36,6 +36,12 @@ pub trait Backend {
     fn restore_sequence(&self) -> String {
         String::new()
     }
+    /// What gives the terminal to a program while the editor's screen stays on it (a shell
+    /// command the editor waits for): [`Backend::restore_sequence`] but the screen (the
+    /// alternate one, and its background colour) kept. Empty for a backend that writes nothing.
+    fn handover_sequence(&self) -> String {
+        String::new()
+    }
     /// Draws styled text to the terminal
     fn draw<'a, I>(&mut self, content: I) -> Result<(), io::Error>
     where

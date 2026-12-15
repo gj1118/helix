@@ -92,6 +92,48 @@ pub struct TerminaBackend {
 }
 
 impl TerminaBackend {
+    /// What [`Backend::restore`] writes; without `leave_screen`, the alternate screen and its
+    /// background colour stay (see [`Backend::handover_sequence`]).
+    fn reset_sequence(&self, leave_screen: bool) -> String {
+        let mut sequence = String::new();
+        // the pointer shape and the secondary cursors
+        sequence.push_str("\x1b]22;\x1b\\");
+        if self.capabilities.kitty_multi_cursor {
+            sequence.push_str(&secondary_cursors_sequence(&[]));
+        }
+        // the extensions
+        if self.capabilities.kitty_keyboard == KittyKeyboardSupport::Full {
+            sequence.push_str(&Csi::Keyboard(csi::Keyboard::PopFlags(1)).to_string());
+        }
+        if self.capabilities.theme_mode.is_some() {
+            sequence.push_str(&decreset!(Theme).to_string());
+        }
+        // the mouse
+        if self.config.enable_mouse_capture {
+            sequence.push_str(&format!(
+                "{}{}{}{}{}",
+                decreset!(MouseTracking),
+                decreset!(ButtonEventMouse),
+                decreset!(AnyEventMouse),
+                decreset!(RXVTMouse),
+                decreset!(SGRMouse),
+            ));
+        }
+        sequence.push_str(&format!(
+            "{}{}{}",
+            &self.reset_cursor_command,
+            decreset!(BracketedPaste),
+            decreset!(FocusTracking),
+        ));
+        if leave_screen {
+            sequence.push_str(&decreset!(ClearAndEnableAlternateScreen).to_string());
+            if self.background_color.is_some() {
+                sequence.push_str(&self.background_reset_sequence());
+            }
+        }
+        sequence
+    }
+
     pub fn new(config: Config) -> io::Result<Self> {
         use std::time::{Duration, Instant};
 
@@ -480,41 +522,11 @@ impl Backend for TerminaBackend {
     }
 
     fn restore_sequence(&self) -> String {
-        let mut sequence = String::new();
-        // the pointer shape and the secondary cursors
-        sequence.push_str("\x1b]22;\x1b\\");
-        if self.capabilities.kitty_multi_cursor {
-            sequence.push_str(&secondary_cursors_sequence(&[]));
-        }
-        // the extensions
-        if self.capabilities.kitty_keyboard == KittyKeyboardSupport::Full {
-            sequence.push_str(&Csi::Keyboard(csi::Keyboard::PopFlags(1)).to_string());
-        }
-        if self.capabilities.theme_mode.is_some() {
-            sequence.push_str(&decreset!(Theme).to_string());
-        }
-        // the mouse
-        if self.config.enable_mouse_capture {
-            sequence.push_str(&format!(
-                "{}{}{}{}{}",
-                decreset!(MouseTracking),
-                decreset!(ButtonEventMouse),
-                decreset!(AnyEventMouse),
-                decreset!(RXVTMouse),
-                decreset!(SGRMouse),
-            ));
-        }
-        sequence.push_str(&format!(
-            "{}{}{}{}",
-            &self.reset_cursor_command,
-            decreset!(BracketedPaste),
-            decreset!(FocusTracking),
-            decreset!(ClearAndEnableAlternateScreen),
-        ));
-        if self.background_color.is_some() {
-            sequence.push_str(&self.background_reset_sequence());
-        }
-        sequence
+        self.reset_sequence(true)
+    }
+
+    fn handover_sequence(&self) -> String {
+        self.reset_sequence(false)
     }
 
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
