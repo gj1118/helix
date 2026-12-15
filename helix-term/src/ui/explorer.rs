@@ -2016,7 +2016,7 @@ impl Explorer {
             let result = crate::commands::git::changes_under(root.clone(), trusted, providers)
                 .await
                 .map(|changes| StatusMap::new(&changes, &root));
-            let call: Callback = Callback::EditorCompositor(Box::new(move |editor, compositor| {
+            let call: Callback = Callback::EditorCompositor(Box::new(move |_, compositor| {
                 let Some(explorer) = compositor.find_id::<Explorer>(EXPLORER_ID) else {
                     return;
                 };
@@ -2028,7 +2028,7 @@ impl Explorer {
                         explorer.git_interval = git_status_interval(started.elapsed());
                         if explorer.git != map {
                             explorer.git = map;
-                            editor.needs_redraw = true;
+                            helix_event::request_redraw();
                         }
                     }
                     Ok(_) => explorer.git_asked = None,

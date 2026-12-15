@@ -150,7 +150,7 @@ fn attach_code_lenses(
     doc.code_lenses = lenses;
     doc.code_lenses_version = Some(requested_version);
     doc.code_lens_resolve_handle = Some(doc.code_lens_resolve_controller.restart());
-    editor.needs_redraw = true;
+    helix_event::request_redraw();
     resolve_visible_code_lenses(editor);
 }
 
@@ -236,7 +236,7 @@ pub fn resolve_visible_code_lenses(editor: &mut Editor) {
                 // Same lens: a server must not move it by resolving.
                 if lens.lens.range == resolved.range {
                     lens.lens = resolved;
-                    editor.needs_redraw = true;
+                    helix_event::request_redraw();
                 }
             })
             .await;
