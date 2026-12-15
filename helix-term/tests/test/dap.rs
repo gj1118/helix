@@ -23,7 +23,7 @@ fn lang_conf(log: &Path) -> String {
         name = "mockdap"
         transport = "stdio"
         command = "python3"
-        args = ["{MOCK}", "{log}"]
+        args = ['{MOCK}', '{log}']
 
         [[language.debugger.templates]]
         name = "run"

@@ -45,7 +45,7 @@ async fn check_mouse_switch(
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("hello"), "")?;
     let prefix = "./he";
-    let mut config = helpers::test_config();
+    let mut config = helpers::test_config_lf();
     config.editor.auto_completion = false;
     config.editor.mouse_yank_register = 'a';
     config.editor.middle_click_paste = true;
@@ -197,7 +197,7 @@ async fn scrolling_another_view_keeps_completion() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("hello"), "")?;
     let prefix = "./he";
-    let mut config = helpers::test_config();
+    let mut config = helpers::test_config_lf();
     config.editor.auto_completion = false;
     let mut app = AppBuilder::new()
         .with_config(config)
@@ -243,7 +243,7 @@ async fn bufferline_click_clears_completion() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("hello"), "")?;
     let prefix = "./he";
-    let mut config = helpers::test_config();
+    let mut config = helpers::test_config_lf();
     config.editor.auto_completion = false;
     config.editor.bufferline.render_mode = helix_view::editor::BufferLineRenderMode::Always;
     let mut app = AppBuilder::new()
@@ -315,11 +315,11 @@ async fn explorer_open_clears_completion() -> anyhow::Result<()> {
     use helix_term::ui::explorer::{Explorer, EXPLORER_ID};
 
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     std::fs::write(root.join("hello"), "")?;
     std::fs::write(root.join("other.txt"), "other\n")?;
     let prefix = "./he";
-    let mut config = helpers::test_config();
+    let mut config = helpers::test_config_lf();
     config.editor.auto_completion = false;
     let mut app = AppBuilder::new()
         .with_config(config)

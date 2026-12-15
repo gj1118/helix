@@ -18,10 +18,20 @@ use helix_view::{
 use tempfile::NamedTempFile;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-#[cfg(windows)]
-use crossterm::event::{Event, KeyEvent};
-#[cfg(not(windows))]
-use termina::event::{Event, KeyEvent};
+use event::{Event, KeyEvent};
+
+/// The terminal events the application reads: those of crossterm on Windows, of termina
+/// elsewhere.
+pub mod event {
+    #[cfg(windows)]
+    pub use crossterm::event::{
+        Event, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    #[cfg(not(windows))]
+    pub use termina::event::{
+        Event, KeyEvent, Modifiers as KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+}
 
 /// Specify how to set up the input text with line feeds
 #[derive(Clone, Debug, Default)]
@@ -275,7 +285,9 @@ pub async fn test<T: Into<TestCase>>(test_case: T) -> anyhow::Result<()> {
 pub fn temp_file_with_contents<S: AsRef<str>>(
     content: S,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    let mut temp_file = tempfile::NamedTempFile::new()?;
+    // (the temporary directory has a short name, `RUNNER~1`, on the Windows runners: buffers
+    // have the long one)
+    let mut temp_file = tempfile::NamedTempFile::new_in(real_path(&std::env::temp_dir())?)?;
 
     temp_file
         .as_file_mut()
@@ -284,6 +296,19 @@ pub fn temp_file_with_contents<S: AsRef<str>>(
     temp_file.flush()?;
     temp_file.as_file_mut().sync_all()?;
     Ok(temp_file)
+}
+
+/// The real path of `path`, as the editor has it: without the `\\?\` that `canonicalize` puts
+/// before it on Windows.
+pub fn real_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    Ok(helix_stdx::path::normalize(path.canonicalize()?))
+}
+
+/// [`test_config`], with new buffers in LF on Windows too.
+pub fn test_config_lf() -> Config {
+    let mut config = test_config();
+    config.editor.default_line_ending = helix_view::editor::LineEndingConfig::LF;
+    config
 }
 
 /// Generates a config with defaults more suitable for integration tests

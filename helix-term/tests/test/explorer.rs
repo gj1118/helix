@@ -25,8 +25,9 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 /// A repository with `a.txt` and `sub/b.txt` modified and `new.txt` untracked.
 fn repo() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::create_dir(root.join("sub"))?;
     std::fs::write(root.join("a.txt"), "a\n")?;
     std::fs::write(root.join("sub/b.txt"), "b\n")?;
@@ -252,7 +253,7 @@ async fn the_filter_box_shows_the_filter_and_a_count() -> anyhow::Result<()> {
     async fn send(app: &mut Application, keys: &str) -> anyhow::Result<()> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         for key in helix_view::input::parse_macro(keys)? {
-            tx.send(Ok(termina::Event::Key(key.into())))?;
+            tx.send(Ok(helpers::event::Event::Key(key.into())))?;
         }
         let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
         app.event_loop_until_idle(&mut stream).await;
@@ -513,7 +514,7 @@ async fn ctrl_keys_after_space_x_open_and_while_tree_focused() -> anyhow::Result
 /// A folder with 30 files, for moving through more rows than a page.
 fn many_files() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     for i in 0..30 {
         std::fs::write(root.join(format!("f{i:02}.txt")), "x\n")?;
     }
@@ -622,7 +623,7 @@ async fn uppercase_keys_typed_with_shift_reach_the_tree() -> anyhow::Result<()> 
                 code: KeyCode::Char(ch),
                 modifiers,
             };
-            tx.send(Ok(termina::Event::Key(key.into())))?;
+            tx.send(Ok(helpers::event::Event::Key(key.into())))?;
         }
         let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
         app.event_loop_until_idle(&mut stream).await;
@@ -1260,7 +1261,7 @@ async fn a_directory_argument_opens_the_explorer_when_set() -> anyhow::Result<()
 async fn send_keys(app: &mut Application, keys: &str) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for key in helix_view::input::parse_macro(keys)? {
-        tx.send(Ok(termina::Event::Key(key.into())))?;
+        tx.send(Ok(helpers::event::Event::Key(key.into())))?;
     }
     drop(tx);
     let mut stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
@@ -1328,7 +1329,7 @@ fn panel_rows(app: &Application) -> Vec<String> {
 /// A folder with `a.txt` to `d.txt` and the folder `dest`.
 fn four_files() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     std::fs::create_dir(root.join("dest"))?;
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
         std::fs::write(root.join(name), format!("{name}\n"))?;

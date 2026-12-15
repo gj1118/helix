@@ -1091,6 +1091,12 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
+    /// The real path of `dir`, as the editor and git have it: without the `\\?\` that
+    /// `canonicalize` puts before it on Windows.
+    fn real_path(dir: &Path) -> PathBuf {
+        helix_stdx::path::normalize(dir.canonicalize().unwrap())
+    }
+
     #[tokio::test]
     async fn stage_unstage_and_stash_against_a_real_repo() {
         if std::process::Command::new("git")
@@ -1101,7 +1107,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = real_path(dir.path());
         run(&root, &["init", "-q"]);
 
         // Before the first commit there is no HEAD: unstage must still work.
@@ -1250,7 +1256,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = real_path(dir.path());
         git(&root, &args(["init", "-q"])).await.unwrap();
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         git(&root, &args(["add", "a.txt"])).await.unwrap();

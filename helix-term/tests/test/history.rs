@@ -28,8 +28,9 @@ fn has_git() -> bool {
 /// A repository whose `a.txt` was committed twice.
 fn repo() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
     let file = root.join("a.txt");
     std::fs::write(&file, "one\ntwo\nthree\n")?;
     git(&root, &["add", "a.txt"]);

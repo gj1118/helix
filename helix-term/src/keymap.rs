@@ -369,6 +369,22 @@ impl Keymaps {
             .is_some_and(|node| node.contains_key(&key))
     }
 
+    /// Whether `key` ends the keys pending (not sticky) with a command, rather than opening
+    /// another menu of keys or cancelling them: the menu shown for the pending keys closes and
+    /// the command runs.
+    pub fn ends_with_command(&self, mode: Mode, key: KeyEvent) -> bool {
+        if self.state.is_empty() || self.sticky.is_some() {
+            return false;
+        }
+        let keymaps = &*self.map();
+        let mut keys = self.state.clone();
+        keys.push(key);
+        matches!(
+            keymaps[&mode].search(&keys),
+            Some(KeyTrie::MappableCommand(_) | KeyTrie::Sequence(_))
+        )
+    }
+
     /// Lookup `key` in the keymap to try and find a command to execute. Escape
     /// key cancels pending keystrokes. If there are no pending keystrokes but a
     /// sticky node is in use, it will be cleared.
@@ -467,6 +483,26 @@ mod tests {
             "i" => normal_mode,
             "i" => goto_definition,
         });
+    }
+
+    #[test]
+    fn a_key_that_ends_a_menu_with_a_command() {
+        let key = |k: &str| str::parse::<KeyEvent>(k).unwrap();
+        let mut keymaps = Keymaps::default();
+        // nothing pending: no menu to end
+        assert!(!keymaps.ends_with_command(Mode::Normal, key("f")));
+
+        assert!(matches!(
+            keymaps.get(Mode::Normal, key("space")),
+            KeymapResult::Pending(_)
+        ));
+        // `Space f` runs the file picker; `Space w` opens another menu; `Space ç` is nothing
+        assert!(keymaps.ends_with_command(Mode::Normal, key("f")));
+        assert!(!keymaps.ends_with_command(Mode::Normal, key("w")));
+        assert!(!keymaps.ends_with_command(Mode::Normal, key("ç")));
+        // (asking changes nothing pending)
+        let pending: Vec<KeyEvent> = keymaps.pending().to_vec();
+        assert_eq!(pending, vec![key("space")]);
     }
 
     #[test]

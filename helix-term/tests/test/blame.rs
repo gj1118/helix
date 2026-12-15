@@ -22,8 +22,9 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 
 fn repo_with_commit() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
+    let root = helpers::real_path(dir.path())?;
     git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
     let file = root.join("a.txt");
     std::fs::write(&file, "one\ntwo\n")?;
     git(&root, &["add", "a.txt"]);

@@ -1,6 +1,6 @@
 use super::*;
 use helix_term::application::Application;
-use termina::event::{MouseButton, MouseEventKind};
+use helpers::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 async fn mouse(
@@ -10,11 +10,11 @@ async fn mouse(
     row: u16,
 ) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    tx.send(Ok(termina::Event::Mouse(termina::event::MouseEvent {
+    tx.send(Ok(Event::Mouse(MouseEvent {
         kind,
         column,
         row,
-        modifiers: termina::event::Modifiers::empty(),
+        modifiers: KeyModifiers::empty(),
     })))?;
     app.event_loop_until_idle(&mut UnboundedReceiverStream::new(rx))
         .await;

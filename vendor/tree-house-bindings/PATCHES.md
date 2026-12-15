@@ -43,4 +43,4 @@ when a parse is cancelled (`src/parser.rs`).
 unoptimized, it dominated the time of every debug test touching syntax.
 
 The test `next_match_with_all_captures_disabled` uses Helix's Python grammar
-(`runtime/grammars/python.so`) instead of tree-house's test grammars, which are not here.
+(`runtime/grammars/python`, `.so`, `.dylib` or `.dll`) instead of tree-house's test grammars, which are not here.

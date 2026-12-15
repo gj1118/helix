@@ -30,13 +30,15 @@ impl PluginLoader {
                 continue;
             }
 
-            // Iterate through subdirectories
-            let entries = std::fs::read_dir(dir)?;
+            // The subdirectories by name: the file system lists them in an order of its own, and
+            // plugins that add to the same place (a row of the explorer, a key) would load, and
+            // show, in another order on each machine.
+            let mut paths = std::fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<PathBuf>>>()?;
+            paths.sort();
 
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-
+            for path in paths {
                 if path.is_dir() {
                     match self.load_plugin_metadata(&path) {
                         Ok(plugin) => {
@@ -133,6 +135,21 @@ mod tests {
 
         let plugins = loader.discover_plugins().unwrap();
         assert_eq!(plugins.len(), 0);
+    }
+
+    #[test]
+    fn plugins_are_discovered_by_name() {
+        let temp_dir = TempDir::new().unwrap();
+        for name in ["tree", "pile", "star", "auto-save"] {
+            let plugin_dir = temp_dir.path().join(name);
+            std::fs::create_dir(&plugin_dir).unwrap();
+            std::fs::write(plugin_dir.join("init.lua"), "").unwrap();
+        }
+
+        let loader = PluginLoader::new(vec![temp_dir.path().to_path_buf()]);
+        let plugins = loader.discover_plugins().unwrap();
+        let names: Vec<&str> = plugins.iter().map(|p| p.metadata.name.as_str()).collect();
+        assert_eq!(names, ["auto-save", "pile", "star", "tree"]);
     }
 
     #[test]

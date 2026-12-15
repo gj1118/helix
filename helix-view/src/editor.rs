@@ -2883,6 +2883,10 @@ pub enum PendingQuit {
 pub struct Editor {
     /// Current editing mode.
     pub mode: Mode,
+    /// Gives the terminal to a blocking shell command (see [`TerminalHandover`]).
+    ///
+    /// [`TerminalHandover`]: crate::terminal_handover::TerminalHandover
+    pub terminal_handover: crate::terminal_handover::TerminalHandover,
     pub tree: Tree,
     /// The buffers of each tab page (by its root container): the ones opened or shown in
     /// it. What the bufferline lists with `[editor.bufferline] scope = "tab"`.
@@ -2998,6 +3002,8 @@ pub struct Editor {
     pub exit_code: i32,
 
     pub config_events: (UnboundedSender<ConfigEvent>, UnboundedReceiver<ConfigEvent>),
+    /// A frame is on its way: set where its timer is ([`Editor::wait_event`]), which is not
+    /// started again meanwhile. To ask for a frame, call [`helix_event::request_redraw`].
     pub needs_redraw: bool,
     /// Cached position of the cursor calculated during rendering.
     /// The content of `cursor_cache` is returned by `Editor::cursor` if
@@ -3295,6 +3301,7 @@ impl Editor {
 
         Self {
             mode: Mode::Normal,
+            terminal_handover: Default::default(),
             tree: Tree::new(area),
             tab_buffers: HashMap::new(),
             next_document_id: DocumentId::default(),
@@ -4443,11 +4450,15 @@ impl Editor {
     /// old-files-exclusions`: a commit message opens at its start).
     fn excluded_from_old_files(&self, path: &Path) -> bool {
         let path = path.to_string_lossy();
+        // (the default exclusions are written with `/`, which must do for `\` on Windows)
+        let slashed = cfg!(windows).then(|| path.replace('\\', "/"));
         self.config()
             .persistence
             .old_files_exclusions
             .iter()
-            .any(|regex| regex.is_match(&path))
+            .any(|regex| {
+                regex.is_match(&path) || slashed.as_ref().is_some_and(|path| regex.is_match(path))
+            })
     }
 
     /// Notes where the cursor was last in a document, for when its file is opened again: in

@@ -86,7 +86,7 @@ fn column(app: &Application, row: u16, needle: &str) -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_diff_shows_both_versions_side_by_side() -> anyhow::Result<()> {
-    let (app, old, _new) = app_with_diff(helpers::test_config()).await?;
+    let (mut app, old, _new) = app_with_diff(helpers::test_config()).await?;
     let session = app.editor.diff_sessions.first().expect("a diff");
     assert_eq!(app.editor.tree.focus, session.right_view);
     // the old version on the left, a read-only snapshot titled after its file
@@ -128,8 +128,6 @@ async fn a_diff_shows_both_versions_side_by_side() -> anyhow::Result<()> {
         "{rows:#?}"
     );
     assert!(rows[3].contains("removed();"), "{rows:#?}");
-    // the status line of the left side: its title
-    assert!(rows[12].contains("(old)"), "{rows:#?}");
 
     // the backgrounds: the changed lines, the changed words, not the others
     let styles = DiffStyles::new(&app.editor.theme);
@@ -172,6 +170,12 @@ async fn a_diff_shows_both_versions_side_by_side() -> anyhow::Result<()> {
     for row in 5..8 {
         assert_eq!(bg(x + 8, row), styles.add.bg.unwrap(), "row {row}");
     }
+
+    // the status line of the left side: its title (in a terminal wide enough for the path of
+    // the temporary directory)
+    app.resize_terminal(300, 14).await;
+    let rows = app.rendered_rows();
+    assert!(rows[12].contains("(old)"), "{rows:#?}");
     Ok(())
 }
 
@@ -425,6 +429,7 @@ async fn diff_git_compares_with_the_index_or_a_revision() -> anyhow::Result<()> 
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     let file = root.join("main.rs");
     std::fs::write(&file, "one\ntwo\n")?;
     git(root, &["add", "main.rs"])?;
@@ -503,6 +508,7 @@ async fn diff_git_works_through_symlinks() -> anyhow::Result<()> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     std::fs::write(root.join("main.rs"), "one\n")?;
     git(root, &["add", "main.rs"])?;
     git(root, &["commit", "-qm", "first"])?;
@@ -850,6 +856,7 @@ fn repo_with_changes() -> anyhow::Result<tempfile::TempDir> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     for name in ["a.rs", "b.rs"] {
         std::fs::write(root.join(name), format!("// {name}\nfn one() {{}}\n"))?;
     }
@@ -1021,6 +1028,7 @@ async fn changes_are_staged_and_unstaged() -> anyhow::Result<()> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     let head = "a\nb\nc\nd\ne\nf\ng\nh\n";
     std::fs::write(root.join("f.rs"), head)?;
     git(root, &["add", "."])?;
@@ -1268,6 +1276,7 @@ async fn a_review_commits_what_it_staged() -> anyhow::Result<()> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     committable(&repo)?;
     std::fs::write(root.join("f.rs"), "a\nb\nc\nd\ne\nf\ng\nh\n")?;
     git(root, &["add", "."])?;
@@ -1322,6 +1331,7 @@ fn repo_with_a_conflict(style: &str) -> anyhow::Result<tempfile::TempDir> {
     let repo = tempfile::tempdir()?;
     let root = repo.path();
     git(root, &["init", "-q"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     committable(&repo)?;
     git(root, &["config", "merge.conflictStyle", style])?;
     std::fs::write(root.join("f.rs"), "a\nb\nc\nd\n")?;

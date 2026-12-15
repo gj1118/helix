@@ -95,7 +95,9 @@ async fn saved_selections() -> anyhow::Result<()> {
     ))
     .await?;
 
-    let mut app = helpers::AppBuilder::new().build()?;
+    let mut app = helpers::AppBuilder::new()
+        .with_config(helpers::test_config_lf())
+        .build()?;
     test_key_sequences(
         &mut app,
         vec![

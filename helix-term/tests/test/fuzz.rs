@@ -27,7 +27,7 @@ use helix_term::{
     commands::{typable_command_names, MappableCommand},
     config::{Config, ConfigLoadError},
 };
-use termina::event::{Event, Modifiers, MouseButton, MouseEvent, MouseEventKind};
+use helpers::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use futures_util::FutureExt as _;
 
@@ -556,7 +556,7 @@ async fn run(app: &mut Application, step: &str) -> anyhow::Result<()> {
                 kind,
                 column,
                 row,
-                modifiers: Modifiers::empty(),
+                modifiers: KeyModifiers::empty(),
             });
             helpers::send_events(app, vec![event]).await?;
         }

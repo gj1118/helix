@@ -872,8 +872,12 @@ where
 }
 
 /// The directory the directories of all sessions' generated sources are in.
+///
+/// As the buffers have their paths: on Windows the temporary directory may have a short name
+/// (`C:\Users\RUNNER~1`), and the buffer of a source, asked for by that, was never found: the
+/// source was requested and opened again, without end.
 pub fn adapter_source_dir_root() -> PathBuf {
-    std::env::temp_dir().join("helix-dap-sources")
+    helix_stdx::path::canonicalize(std::env::temp_dir()).join("helix-dap-sources")
 }
 
 /// The directory buffers of the sources a session generated live in. Nothing is ever written

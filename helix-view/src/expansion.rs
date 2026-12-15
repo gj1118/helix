@@ -143,9 +143,10 @@ pub fn expand_shell<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a
     let content = expand_inner(editor, content)?;
 
     let config = editor.config();
-    // Waited for however long it runs, as in upstream Helix: the editor stays out of the
-    // terminal meanwhile, so the command may be a program the user works in (yazi, fzf...),
-    // reached through /dev/tty.
+    // Waited for however long it runs, as in upstream Helix. The terminal is given to it
+    // meanwhile (normal screen and mode, see `terminal_handover`), so the command may be a
+    // program the user works in (yazi, fzf...), reached through /dev/tty.
+    editor.terminal_handover.release();
     let output = run_shell(&config.shell, content.as_ref(), None)?;
 
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
