@@ -148,7 +148,9 @@ async fn file_variables() -> anyhow::Result<()> {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let dir = file.path().parent().unwrap().to_string_lossy().into_owned();
+    let dir = helpers::real_path(file.path().parent().unwrap())?
+        .to_string_lossy()
+        .into_owned();
     test_key_sequence(
         &mut app,
         Some(":snippet-insert file<ret>"),

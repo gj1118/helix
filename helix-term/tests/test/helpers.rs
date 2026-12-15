@@ -285,7 +285,9 @@ pub async fn test<T: Into<TestCase>>(test_case: T) -> anyhow::Result<()> {
 pub fn temp_file_with_contents<S: AsRef<str>>(
     content: S,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    let mut temp_file = tempfile::NamedTempFile::new()?;
+    // (the temporary directory has a short name, `RUNNER~1`, on the Windows runners: buffers
+    // have the long one)
+    let mut temp_file = tempfile::NamedTempFile::new_in(real_path(&std::env::temp_dir())?)?;
 
     temp_file
         .as_file_mut()

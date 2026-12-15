@@ -230,7 +230,7 @@ async fn saving_under_a_new_name_asks_the_server_again() -> anyhow::Result<()> {
         screen(&session.app)
     );
     let dir = tempfile::tempdir()?;
-    let renamed = dir.path().join("renamed.rs");
+    let renamed = helpers::real_path(dir.path())?.join("renamed.rs");
 
     session
         .send(&format!(":w {}<ret>", renamed.display()))

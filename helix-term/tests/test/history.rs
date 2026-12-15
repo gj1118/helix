@@ -30,6 +30,7 @@ fn repo() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
     let root = helpers::real_path(dir.path())?;
     git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
     let file = root.join("a.txt");
     std::fs::write(&file, "one\ntwo\nthree\n")?;
     git(&root, &["add", "a.txt"]);
