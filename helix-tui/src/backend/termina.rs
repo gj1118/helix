@@ -308,17 +308,22 @@ impl TerminaBackend {
     }
 
     fn reset_background_color(&mut self) -> io::Result<()> {
-        write!(
-            self.terminal,
-            "{}",
-            match self.original_background_color {
-                Some(color) => Osc::ChangeDynamicColors(
-                    osc::DynamicColorNumber::TextBackgroundColor,
-                    vec![color.into()]
-                ),
-                None => Osc::ResetDynamicColor(osc::DynamicColorNumber::TextBackgroundColor),
+        let sequence = self.background_reset_sequence();
+        write!(self.terminal, "{sequence}")
+    }
+
+    /// Puts the terminal's background colour back as it was before the editor changed it.
+    fn background_reset_sequence(&self) -> String {
+        match self.original_background_color {
+            Some(color) => Osc::ChangeDynamicColors(
+                osc::DynamicColorNumber::TextBackgroundColor,
+                vec![color.into()],
+            )
+            .to_string(),
+            None => {
+                Osc::ResetDynamicColor(osc::DynamicColorNumber::TextBackgroundColor).to_string()
             }
-        )
+        }
     }
 
     fn enable_extensions(&mut self) -> io::Result<()> {
@@ -467,24 +472,49 @@ impl Backend for TerminaBackend {
     }
 
     fn restore(&mut self) -> io::Result<()> {
-        self.set_pointer_shape("")?;
-        self.set_multiple_cursors(&[])?;
-        self.disable_extensions()?;
-        self.disable_mouse_capture()?;
-        write!(
-            self.terminal,
+        let sequence = self.restore_sequence();
+        write!(self.terminal, "{sequence}")?;
+        self.terminal.flush()?;
+        self.terminal.enter_cooked_mode()?;
+        Ok(())
+    }
+
+    fn restore_sequence(&self) -> String {
+        let mut sequence = String::new();
+        // the pointer shape and the secondary cursors
+        sequence.push_str("\x1b]22;\x1b\\");
+        if self.capabilities.kitty_multi_cursor {
+            sequence.push_str(&secondary_cursors_sequence(&[]));
+        }
+        // the extensions
+        if self.capabilities.kitty_keyboard == KittyKeyboardSupport::Full {
+            sequence.push_str(&Csi::Keyboard(csi::Keyboard::PopFlags(1)).to_string());
+        }
+        if self.capabilities.theme_mode.is_some() {
+            sequence.push_str(&decreset!(Theme).to_string());
+        }
+        // the mouse
+        if self.config.enable_mouse_capture {
+            sequence.push_str(&format!(
+                "{}{}{}{}{}",
+                decreset!(MouseTracking),
+                decreset!(ButtonEventMouse),
+                decreset!(AnyEventMouse),
+                decreset!(RXVTMouse),
+                decreset!(SGRMouse),
+            ));
+        }
+        sequence.push_str(&format!(
             "{}{}{}{}",
             &self.reset_cursor_command,
             decreset!(BracketedPaste),
             decreset!(FocusTracking),
             decreset!(ClearAndEnableAlternateScreen),
-        )?;
+        ));
         if self.background_color.is_some() {
-            self.reset_background_color()?;
+            sequence.push_str(&self.background_reset_sequence());
         }
-        self.terminal.flush()?;
-        self.terminal.enter_cooked_mode()?;
-        Ok(())
+        sequence
     }
 
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>

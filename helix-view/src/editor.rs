@@ -2883,6 +2883,10 @@ pub enum PendingQuit {
 pub struct Editor {
     /// Current editing mode.
     pub mode: Mode,
+    /// Gives the terminal to a blocking shell command (see [`TerminalHandover`]).
+    ///
+    /// [`TerminalHandover`]: crate::terminal_handover::TerminalHandover
+    pub terminal_handover: crate::terminal_handover::TerminalHandover,
     pub tree: Tree,
     /// The buffers of each tab page (by its root container): the ones opened or shown in
     /// it. What the bufferline lists with `[editor.bufferline] scope = "tab"`.
@@ -3295,6 +3299,7 @@ impl Editor {
 
         Self {
             mode: Mode::Normal,
+            terminal_handover: Default::default(),
             tree: Tree::new(area),
             tab_buffers: HashMap::new(),
             next_document_id: DocumentId::default(),

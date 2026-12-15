@@ -32,6 +32,7 @@ pub mod regex;
 pub mod register;
 pub mod scrollbar;
 pub mod snippets;
+pub mod terminal_handover;
 pub mod terminal_launcher;
 pub mod theme;
 pub mod tree;

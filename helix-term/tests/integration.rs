@@ -66,6 +66,7 @@ mod test {
     mod snippets;
     mod splits;
     mod tabs;
+    mod terminal_handover;
     mod tiny_terminal;
     mod todos;
     mod undo_tree;

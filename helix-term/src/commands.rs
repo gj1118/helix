@@ -9260,12 +9260,14 @@ fn shell(cx: &mut compositor::Context, cmd: &str, behavior: &ShellBehavior) {
 /// Runs a shell command's `job` to the end on the editor's thread, as upstream Helix does:
 /// until the command exits, the editor neither draws nor reads keys, so a program that takes
 /// over the terminal (yazi, lazygit, fzf...) has it to itself, and keys typed meanwhile come
-/// after the output. The job's callback is applied right away when it only needs the editor,
-/// else next.
+/// after the output. The terminal is given to the command meanwhile (normal screen and mode,
+/// see `terminal_handover`), and the next frame claims it again. The job's callback is
+/// applied right away when it only needs the editor, else next.
 pub(crate) fn run_shell_job(
     cx: &mut compositor::Context,
     job: impl std::future::Future<Output = anyhow::Result<job::Callback>> + Send + 'static,
 ) {
+    cx.editor.terminal_handover.release();
     match tokio::task::block_in_place(|| helix_lsp::block_on(job)) {
         Ok(job::Callback::Editor(apply)) => apply(cx.editor),
         result => cx.jobs.callback(async move { result }),

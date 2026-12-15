@@ -30,6 +30,12 @@ pub trait Backend {
     fn reconfigure(&mut self, config: Config) -> Result<(), io::Error>;
     /// Restores the terminal to a normal state, undoes `claim`
     fn restore(&mut self) -> Result<(), io::Error>;
+    /// What [`Backend::restore`] writes to the terminal (all of it but setting the terminal's
+    /// mode back), for whatever gives the terminal back without the backend: a shell command
+    /// the editor waits for. Empty for a backend that writes nothing.
+    fn restore_sequence(&self) -> String {
+        String::new()
+    }
     /// Draws styled text to the terminal
     fn draw<'a, I>(&mut self, content: I) -> Result<(), io::Error>
     where

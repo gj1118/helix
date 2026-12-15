@@ -90,6 +90,10 @@ type Terminal = tui::terminal::Terminal<TerminalBackend>;
 pub struct Application {
     pub compositor: Compositor,
     terminal: Terminal,
+    /// What gives the terminal to a shell command writes (the backend's `restore_sequence`),
+    /// kept as the frames change it (see `TtyHandover`).
+    #[cfg(all(unix, not(feature = "integration")))]
+    handover_sequence: Option<Arc<std::sync::Mutex<String>>>,
     /// Pointer shape last sent to the terminal.
     pointer_shape: helix_view::editor::PointerShape,
     pub editor: Editor,
@@ -522,6 +526,8 @@ impl Application {
         let mut app = Self {
             compositor,
             terminal,
+            #[cfg(all(unix, not(feature = "integration")))]
+            handover_sequence: None,
             pointer_shape: helix_view::editor::PointerShape::Default,
             editor,
             config,
@@ -703,6 +709,16 @@ impl Application {
     }
 
     async fn render(&mut self) {
+        // A shell command had the terminal (see `terminal_handover`): claimed again, and the
+        // whole screen drawn, as when the editor is resumed.
+        if self.editor.terminal_handover.take_released() {
+            if let Err(err) = self.terminal.claim() {
+                log::error!("failed to claim the terminal after a shell command: {err}");
+            }
+            let area = self.terminal.size();
+            self.compositor.resize(area);
+            self.compositor.full_redraw = true;
+        }
         self.handle_plugin_events();
         // (a window opened since the plugins' bar last changed gets it)
         self.editor.sync_window_bars();
@@ -769,6 +785,16 @@ impl Application {
 
         let pos = pos.map(|pos| (pos.col as u16, pos.row as u16));
         self.terminal.draw(pos, kind).unwrap();
+
+        // What gives the terminal back depends on the settings (the mouse...): kept current.
+        #[cfg(all(unix, not(feature = "integration")))]
+        if let Some(sequence) = &self.handover_sequence {
+            let current = self.terminal.backend().restore_sequence();
+            let mut kept = sequence.lock().unwrap_or_else(|err| err.into_inner());
+            if *kept != current {
+                *kept = current;
+            }
+        }
 
         // What the frame itself told the plugins (a prompt it showed reports that it is open)
         // gets a frame of its own: they would otherwise hear of it, and change what they show
@@ -1744,7 +1770,9 @@ impl Application {
 
         self.sync_pointer_shape();
 
-        if should_redraw && !self.editor.should_close() {
+        // (a shell command that had the terminal: the frame claims it again)
+        let released = self.editor.terminal_handover.is_released();
+        if (should_redraw || released) && !self.editor.should_close() {
             self.render().await;
         }
     }
@@ -2396,7 +2424,18 @@ impl Application {
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
+        // (the terminal's own mode is read before it is claimed)
+        #[cfg(all(unix, not(feature = "integration")))]
+        if let Some(handover) = TtyHandover::open() {
+            self.handover_sequence = Some(handover.sequence.clone());
+            self.editor.terminal_handover.install(Box::new(handover));
+        }
         self.terminal.claim()?;
+        #[cfg(all(unix, not(feature = "integration")))]
+        if let Some(sequence) = &self.handover_sequence {
+            *sequence.lock().unwrap_or_else(|err| err.into_inner()) =
+                self.terminal.backend().restore_sequence();
+        }
 
         self.event_loop(input_stream).await;
 
@@ -2742,4 +2781,60 @@ pub enum LspRedraw {
 impl LspRedraw {
     /// How long [`Self::Later`] waits: about the spinner's pace.
     pub const LATER: std::time::Duration = std::time::Duration::from_millis(100);
+}
+
+/// Gives the terminal to a shell command the editor waits for (see `terminal_handover`): writes
+/// what the backend's `restore` writes, then sets the terminal's own mode back (the one it had
+/// before the editor claimed it). The application claims the terminal again before its next
+/// frame.
+#[cfg(all(unix, not(feature = "integration")))]
+struct TtyHandover {
+    tty: std::fs::File,
+    original: libc::termios,
+    sequence: Arc<std::sync::Mutex<String>>,
+}
+
+#[cfg(all(unix, not(feature = "integration")))]
+impl TtyHandover {
+    /// The terminal (`/dev/tty`) and its mode now: before the editor claims it. `None` without
+    /// a terminal.
+    fn open() -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .ok()?;
+        // SAFETY: `termios` is plain data that `tcgetattr` fills in for a valid descriptor.
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut original) } != 0 {
+            return None;
+        }
+        Some(Self {
+            tty,
+            original,
+            sequence: Default::default(),
+        })
+    }
+}
+
+#[cfg(all(unix, not(feature = "integration")))]
+impl helix_view::terminal_handover::Handover for TtyHandover {
+    fn release(&mut self) -> std::io::Result<()> {
+        use std::{io::Write, os::fd::AsRawFd};
+        let sequence = self
+            .sequence
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        // (and the cursor shown: the editor may have hidden it)
+        self.tty.write_all(sequence.as_bytes())?;
+        self.tty.write_all(b"\x1b[?25h")?;
+        self.tty.flush()?;
+        // SAFETY: a valid descriptor and the `termios` `tcgetattr` filled in.
+        if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
